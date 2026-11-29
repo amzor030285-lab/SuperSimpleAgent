@@ -165,8 +165,57 @@ namespace SuperSimpleAgentGUI
 
             _approvalMode = normalizedMode;
             UpdateApprovalModeButton();
+
+            // Persist the mode: the CLI re-reads LLMSettings.ini on /reload, so a
+            // mode that only lived in this button was silently dropped the next
+            // time the user saved Options, applied a preset or built the index.
+            PersistApprovalMode(normalizedMode);
+
             if (processHandler != null && processHandler.IsProcessRunning)
                 processHandler.SendInput("/approval " + normalizedMode);
+        }
+
+        /// <summary>
+        /// Writes the approval mode into LLMSettings.ini and refreshes the
+        /// in-memory config, so the file, this window and the CLI agree.
+        /// </summary>
+        private void PersistApprovalMode(string mode)
+        {
+            try
+            {
+                string path = App.ConfigFilePath;
+                if (string.IsNullOrEmpty(path))
+                    return;
+                if (!IniFileHandler.SetValue(path, "approvalmode", mode))
+                    return;
+                if (App.Config != null)
+                    App.Config.LoadConfig(path);
+            }
+            catch (Exception)
+            {
+                // The mode still reaches the CLI over its command pipe; a failed
+                // file write only means the mode is not remembered next time.
+            }
+        }
+
+        /// <summary>
+        /// The CLI reports the mode it really runs in (it can be changed from the
+        /// CLI prompt as well). The button follows the CLI instead of pretending.
+        /// </summary>
+        private void OnApprovalModeReceived(string mode)
+        {
+            string normalizedMode = ToolApproval.NormalizeMode(mode);
+            if (normalizedMode == null)
+                return;
+
+            OnUi(() =>
+            {
+                if (string.Equals(_approvalMode, normalizedMode, StringComparison.Ordinal))
+                    return;
+                _approvalMode = normalizedMode;
+                UpdateApprovalModeButton();
+                PersistApprovalMode(normalizedMode);
+            });
         }
 
         private void UpdateReasoningEffortLabel()
@@ -241,6 +290,7 @@ namespace SuperSimpleAgentGUI
             processHandler.StatusReceived += OnStatusReceived;
             processHandler.RunningToolReceived += OnRunningToolReceived;
             processHandler.ReadyReceived += OnReadyReceived;
+            processHandler.ApprovalModeReceived += OnApprovalModeReceived;
 
             _tokenCount = 0;
             UpdateTokenStatus();

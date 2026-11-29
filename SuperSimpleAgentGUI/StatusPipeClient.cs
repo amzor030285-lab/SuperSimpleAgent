@@ -19,6 +19,9 @@ public sealed class StatusPipeClient : IDisposable
     public event Action<string> RunningToolReceived;
     public event Action ReadyReceived;
 
+    /// <summary>Raised when the CLI reports the tool approval mode it runs in.</summary>
+    public event Action<string> ApprovalModeReceived;
+
     public StatusPipeClient(int processId)
     {
         _processId = processId;
@@ -89,6 +92,15 @@ public sealed class StatusPipeClient : IDisposable
                             Action<IndexingStatusEvent> indexingHandler = IndexingStatusReceived;
                             if (indexingHandler != null)
                                 indexingHandler(indexing);
+                            continue;
+                        }
+
+                        string approvalMode;
+                        if (StatusPipe.TryParseApprovalModeLine(line, out approvalMode))
+                        {
+                            Action<string> approvalHandler = ApprovalModeReceived;
+                            if (approvalHandler != null)
+                                approvalHandler(approvalMode);
                         }
                     }
                 }

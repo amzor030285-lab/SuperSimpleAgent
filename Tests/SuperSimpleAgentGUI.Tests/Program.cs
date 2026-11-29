@@ -51,6 +51,8 @@ namespace SuperSimpleAgentGUI.Tests
                     TestAssert.Contains(text, "jevscreenask=1", "jev screen-switch ask default");
                     TestAssert.Contains(text, "jevscreenconfig=1", "jev screen-switch config default");
                     TestAssert.Contains(text, "jevscreenauto=1", "jev screen-switch auto default");
+                    TestAssert.Contains(text, "jevretrylimit=3", "jev auto retry budget default");
+                    TestAssert.Contains(text, "approvalmode=config", "approval mode default");
                     TestAssert.Contains(text, "apikey=dpapi:", "api key encrypted on disk");
                     TestAssert.True(!text.Contains("apikey=key"), "api key not in plaintext");
                     TestAssert.Equal("key", new ConfigHandler(path).GetConfigValue("apikey"), "api key decrypts on read");
@@ -80,6 +82,32 @@ namespace SuperSimpleAgentGUI.Tests
                         if (line.StartsWith("chatpath=", StringComparison.Ordinal))
                             chatLine = line;
                     TestAssert.Equal("chatpath=/chat/completions", chatLine, "explicit chatpath trimmed and kept");
+                }
+            });
+
+            TestRunner.Run("SettingsIniWriter.approval_mode_roundtrip", () =>
+            {
+                // The Options save rewrites the whole file, so the approval mode
+                // must be carried over: dropping it reset the mode the user had
+                // picked with the GUI button, because the CLI reads the key back
+                // on every /reload.
+                List<string> lines = SettingsIniWriter.GetSystemSettings(
+                    "key", "https://open.bigmodel.cn/api/paas/v4", "",
+                    "glm-4-flash", "Hello", 4096, approvalMode: "auto");
+                string modeLine = null;
+                foreach (string line in lines)
+                    if (line.StartsWith("approvalmode=", StringComparison.Ordinal))
+                        modeLine = line;
+                TestAssert.Equal("approvalmode=auto", modeLine, "the mode is carried over");
+
+                // A fresh install starts in the default mode, stated in the file.
+                using (TempWorkspace ws = new TempWorkspace("gui-ini-approval"))
+                {
+                    string path = ws.Combine("LLMSettings.ini");
+                    SettingsIniWriter.WriteInitialConfig(
+                        path, "key", "https://open.bigmodel.cn/api/paas/v4", "glm-4-flash", "Hello", 4096);
+                    TestAssert.Equal("config", new ConfigHandler(path).GetConfigValue("approvalmode"),
+                        "a fresh install starts in config mode");
                 }
             });
 
@@ -528,12 +556,20 @@ namespace SuperSimpleAgentGUI.Tests
                         TestAssert.Equal("config", gui.MainButtonName("approvalModeButton"), "default mode");
                         gui.ClickMainButton("approvalModeButton");
                         TestAssert.Equal("plan", gui.MainButtonName("approvalModeButton"), "after first click");
+                        TestAssert.Contains(
+                            File.ReadAllText(Path.Combine(ws.Path, "LLMSettings.ini")),
+                            "approvalmode=plan",
+                            "the mode is written to the file, so a reload cannot drop it");
                         gui.ClickMainButton("approvalModeButton");
                         TestAssert.Equal("ask", gui.MainButtonName("approvalModeButton"), "after second click");
                         gui.ClickMainButton("approvalModeButton");
                         TestAssert.Equal("auto", gui.MainButtonName("approvalModeButton"), "after third click");
                         gui.ClickMainButton("approvalModeButton");
                         TestAssert.Equal("config", gui.MainButtonName("approvalModeButton"), "cycles back");
+                        TestAssert.Contains(
+                            File.ReadAllText(Path.Combine(ws.Path, "LLMSettings.ini")),
+                            "approvalmode=config",
+                            "the file follows the button");
 
                         // The CLI must have received the mode (a shell tool call in
                         // config mode would otherwise open the approval dialog).

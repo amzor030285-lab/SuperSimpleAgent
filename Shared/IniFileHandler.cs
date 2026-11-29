@@ -62,5 +62,55 @@ public static class IniFileHandler
 
         return dict;
     }
+
+    /// <summary>
+    /// Updates one key in an INI file, keeping every other line, section and
+    /// comment. Every occurrence of the key is rewritten, because the loader
+    /// takes the last one. When the file does not have the key yet it is
+    /// appended at the end - the loader ignores sections, so the position
+    /// does not matter. A missing file is not created: writing a lone key
+    /// would leave a configuration without a server or a model. Returns false
+    /// when the file could not be written.
+    /// </summary>
+    public static bool SetValue(string path, string key, string value)
+    {
+        if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(key))
+            return false;
+
+        try
+        {
+            if (!File.Exists(path))
+                return false;
+
+            var lines = new List<string>();
+            lines.AddRange(File.ReadAllLines(path));
+
+            string prefix = key + "=";
+            string replacement = prefix + (value ?? string.Empty);
+            bool found = false;
+
+            for (int i = 0; i < lines.Count; i++)
+            {
+                string trimmed = lines[i].Trim();
+                if (trimmed.Length == 0 || trimmed.StartsWith("#", StringComparison.Ordinal))
+                    continue;
+                if (!trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                lines[i] = replacement;
+                found = true;
+            }
+
+            if (!found)
+                lines.Add(replacement);
+
+            File.WriteAllLines(path, lines.ToArray());
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 }
 

@@ -282,6 +282,13 @@
                               IsChecked="{Binding JevScreenAuto, UpdateSourceTrigger=PropertyChanged}"
                               ToolTip="When on, every auto-mode call goes through the gate; a confirm asks the human. When off, auto keeps running everything unattended."/>
 
+                    <Label Content="Auto-mode retries after the gate declines a call (0 = ask the human at once):"/>
+                    <TextBox x:Name="JevRetryLimitTextBox"
+                             Text="{Binding JevRetryLimit, UpdateSourceTrigger=PropertyChanged}"
+                             Height="23"
+                             Margin="0,4,0,8"
+                             ToolTip="In auto mode a call the gate declines is handed back to the model, which may rewrite it. After this many rewrites the human is asked. A gate that does not answer is never retried; an identical repeat skips the rest of the budget."/>
+
                 </StackPanel>
             </ScrollViewer>
 

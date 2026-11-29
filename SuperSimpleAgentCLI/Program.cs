@@ -92,6 +92,12 @@ namespace SuperSimpleAgentCLI
             client.ApprovalMode = mode;
             bool isPlan = ToolApproval.IsPlanMode(mode);
 
+            // The GUI shows the mode on its button: tell it the new value, so the
+            // button shows what the CLI really does even when the mode was
+            // changed from the CLI prompt instead of the GUI.
+            if (StatusPipe != null)
+                StatusPipe.PublishApprovalMode(mode);
+
             if (wasPlan != isPlan && conversation != null)
             {
                 string marker = isPlan ? PlanMode.EnterPlanMessage() : PlanMode.ExitPlanMessage();
@@ -506,6 +512,13 @@ namespace SuperSimpleAgentCLI
                 }
             }
 
+            // Tell the GUI which approval mode this process actually runs in.
+            // The GUI button must show the real state: the CLI can be switched
+            // from its own prompt as well, and the GUI is not the only writer.
+            // Guarded like the other two publish sites, for consistency.
+            if (StatusPipe != null)
+                StatusPipe.PublishApprovalMode(client.ApprovalMode);
+
             // The restore notice is printed only when we actually enter interactive
             // mode: a headless one-shot (the in-app scheduler) returns before this
             // point, keeping its stdout clean for the Output snippet. It is
@@ -579,6 +592,10 @@ namespace SuperSimpleAgentCLI
                         "toolsrequiringapproval", AppConstants.DefaultToolsRequiringApproval);
                     client.ApprovalMode = ToolApproval.NormalizeMode(Config.GetConfigValue("approvalmode"))
                         ?? AppConstants.DefaultApprovalMode;
+                    // The mode can change with the file (the GUI writes it there),
+                    // so the GUI is told what this process now runs in.
+                    if (StatusPipe != null)
+                        StatusPipe.PublishApprovalMode(client.ApprovalMode);
                     assistantName = Config.GetConfigValue("assistantname");
                     if (string.IsNullOrWhiteSpace(assistantName))
                         assistantName = AppConstants.DefaultAssistantName;

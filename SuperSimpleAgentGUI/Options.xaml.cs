@@ -57,6 +57,7 @@ namespace SuperSimpleAgentGUI
         private bool _jevScreenAsk;
         private bool _jevScreenConfig;
         private bool _jevScreenAuto;
+        private int _jevRetryLimit = 3;
         private readonly ProcessHandler _processHandler;
         /// <summary>Theme currently persisted in colors.ini; restored if the dialog is cancelled.</summary>
         private string _savedTheme;
@@ -357,6 +358,20 @@ namespace SuperSimpleAgentGUI
         {
             get { return _jevScreenAuto; }
             set { _jevScreenAuto = value; OnPropertyChanged(nameof(JevScreenAuto)); }
+        }
+
+        /// <summary>
+        /// How many times auto mode may hand a gate-declined call back to the
+        /// model before the human is asked (0 = ask at once).
+        /// </summary>
+        public int JevRetryLimit
+        {
+            get { return _jevRetryLimit; }
+            set
+            {
+                _jevRetryLimit = value < 0 ? 0 : value;
+                OnPropertyChanged(nameof(JevRetryLimit));
+            }
         }
 
         public Options(ProcessHandler processHandler)
@@ -683,6 +698,7 @@ namespace SuperSimpleAgentGUI
             BuildToolOptionsUI(config);
             BuildToolTimeoutsUI(config);
             MakeDigitsOnly(MaxConsecutiveFailedToolCallsTextBox);
+            MakeDigitsOnly(JevRetryLimitTextBox);
             RefreshPresetCombo(null);
             RefreshWorkspaceStatus();
 
@@ -894,6 +910,7 @@ namespace SuperSimpleAgentGUI
             JevScreenAsk = config.GetConfigBool("jevscreenask", true);
             JevScreenConfig = config.GetConfigBool("jevscreenconfig", true);
             JevScreenAuto = config.GetConfigBool("jevscreenauto", true);
+            JevRetryLimit = config.GetConfigInt("jevretrylimit", 3);
 
             ApiKeyPasswordBox.Password = ApiKey;
             EmbeddingsApiKeyPasswordBox.Password = EmbeddingsApiKey;
@@ -1042,12 +1059,25 @@ namespace SuperSimpleAgentGUI
                     "ragmaxresults=" + RagMaxResults,
                     "ragretrievemode=" + (RagRetrieveMode ?? "newchat"),
                 }),
-                new KeyValuePair<string, List<string>>("System", SettingsIniWriter.GetSystemSettings(ApiKey, ServerURL, ChatPath, Model, SysPrompt, ContextWindowSize, RepetitionGuardEnabled, ResponseTimeout, StreamStallTimeout)),
+                new KeyValuePair<string, List<string>>("System", SettingsIniWriter.GetSystemSettings(ApiKey, ServerURL, ChatPath, Model, SysPrompt, ContextWindowSize, RepetitionGuardEnabled, ResponseTimeout, StreamStallTimeout, CurrentApprovalMode())),
                 new KeyValuePair<string, List<string>>("Workspace", SettingsIniWriter.GetWorkspaceSettings(WorkspaceEnabled, WorkspacePath, WorkspaceMaxKb)),
                 new KeyValuePair<string, List<string>>("Tools", GetToolSettings()),
             };
             AddDynamicToolSettings(sections);
             SettingsIniWriter.WriteSections(path, sections);
+        }
+
+        /// <summary>
+        /// The tool approval mode currently in force. The mode lives in the INI
+        /// (the GUI button writes it there, the CLI reads it back on /reload),
+        /// so saving Options must carry it over instead of dropping it.
+        /// </summary>
+        private string CurrentApprovalMode()
+        {
+            string mode = App.Config == null
+                ? null
+                : ToolApproval.NormalizeMode(App.Config.GetConfigValue("approvalmode"));
+            return mode ?? AppConstants.DefaultApprovalMode;
         }
 
         private List<string> GetToolSettings()
@@ -1077,6 +1107,7 @@ namespace SuperSimpleAgentGUI
                 "jevscreenask=" + (JevScreenAsk ? "1" : "0"),
                 "jevscreenconfig=" + (JevScreenConfig ? "1" : "0"),
                 "jevscreenauto=" + (JevScreenAuto ? "1" : "0"),
+                "jevretrylimit=" + JevRetryLimit,
             };
 
             foreach (var kvp in _toolTimeoutControls)

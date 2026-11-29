@@ -125,6 +125,26 @@ public class LLMClient
         int maxConsecutiveFailedToolCalls = Math.Max(0, config.GetConfigInt("maxconsecutivefailedtoolcalls", 10));
         int consecutiveFailedToolCalls = 0;
 
+        // Gate retries: in auto mode a live "confirm" is handed back to the
+        // model this many times before the human is asked. A gate that did not
+        // answer never earns a retry (see the tool loop).
+        int jevRetryLimit = Math.Max(0, config.GetConfigInt("jevretrylimit", 3));
+        int jevDeclineCount = 0;
+        string lastDeclinedCall = null;
+
+        // The folder tool calls are expected to stay in: the workspace root when
+        // the feature is on and the folder exists, the launch folder otherwise.
+        string workspaceRoot = null;
+        try
+        {
+            workspaceRoot = Workspace.Resolve().EffectiveRoot;
+        }
+        catch (Exception)
+        {
+        }
+        if (string.IsNullOrEmpty(workspaceRoot))
+            workspaceRoot = Workspace.LaunchDirectory();
+
         // Safety guard for unattended execution (auto/config modes). In plan mode
         // the tool allowlist is already restrictive, and in ask mode the human is the
         // gate, so the guard stays out of the way there.
@@ -243,6 +263,14 @@ public class LLMClient
             // waiting for the full response before printing them. A tool that requires approval
             // is suppressed here since the approval prompt below shows its name + args instead.
             // Hidden: name only (no args). outputOnly: no tool-call UI at all.
+            //
+            // Auto and plan mode show the call even when the tool is in the approval
+            // list: neither mode puts a prompt in front of it (auto runs it, or the
+            // gate hands it back to the model), so suppressing it would hide the
+            // command the turn actually attempted.
+            bool autoApprovalMode = string.Equals(
+                ApprovalMode, ToolApproval.ModeAuto, StringComparison.OrdinalIgnoreCase);
+            bool planApprovalMode = ToolApproval.IsPlanMode(ApprovalMode);
             bool toolCallUiOpen = false;
             bool toolCallArgsEndedWithNewline = true;
             bool currentToolCallSuppressed = false;
@@ -260,7 +288,8 @@ public class LLMClient
                             ChatOutput.WriteLine("[/tool call]");
                         }
 
-                        currentToolCallSuppressed = approvalSet.Contains(toolCall.Name);
+                        currentToolCallSuppressed = approvalSet.Contains(toolCall.Name)
+                            && !autoApprovalMode && !planApprovalMode;
 
                         if (!currentToolCallSuppressed)
                         {
@@ -412,7 +441,9 @@ public class LLMClient
                                 call.Name,
                                 call.Arguments,
                                 registry.GetToolDescription(call.Name),
-                                RecentMessagesForDecision(conversation));
+                                RecentMessagesForDecision(conversation),
+                                GoalForDecision(conversation),
+                                workspaceRoot);
                             int jevExitCode = 0;
                             string jevResponse = CurlClient.PostJson(
                                 jevUrl, jevApiKey, jevPayload, JevDecisionClient.TimeoutSeconds, out jevExitCode);
@@ -421,15 +452,28 @@ public class LLMClient
                     }
                     bool jevAllowed = jevDecision != null && jevDecision.Choice == JevGateChoice.Allow;
 
+                    // In auto mode a live "confirm" goes back to the model first:
+                    // it gets a bounded number of chances to rewrite the call into
+                    // a safer shape, and only then a human is asked. A gate that
+                    // did not answer (dead endpoint, garbage, unknown choice) never
+                    // earns a retry - otherwise a broken gate would hold the turn
+                    // for one full request timeout per attempt before the prompt.
+                    // An identical repeat is the model ignoring the feedback, so it
+                    // skips the remaining budget.
+                    string jevCallSignature = call.Name + "\n" + (call.Arguments ?? string.Empty);
+                    bool jevRepeat = string.Equals(lastDeclinedCall, jevCallSignature, StringComparison.Ordinal);
+                    bool jevRetry = autoMode && screened && jevDecision != null && jevDecision.Answered
+                        && !jevAllowed && !jevRepeat && jevDeclineCount < jevRetryLimit;
+
                     // Who answers the call: a screened call is either allowed by
-                    // the gate (it takes the prompt-approved path) or handed
-                    // back to the human; everything else answers exactly as
-                    // before - ask prompts every call, auto prompts none and
-                    // config prompts the approved list.
+                    // the gate (it takes the prompt-approved path), handed back to
+                    // the model (auto retries), or handed back to the human;
+                    // everything else answers exactly as before - ask prompts every
+                    // call, auto prompts none and config prompts the approved list.
                     bool needsApproval = planMode
                         ? false
                         : screened
-                            ? !jevAllowed
+                            ? (!jevAllowed && !jevRetry)
                             : (askMode || (!autoMode && approvalSet.Contains(call.Name)));
 
                     if (needsApproval && outputOnly)
@@ -513,6 +557,21 @@ public class LLMClient
                         }
                         ExecuteTool(call, out toolContent, out exitCode, out toolImage, out toolImageMime, out toolSeconds, outputOnly);
                         toolRan = true;
+                    }
+                    else if (jevRetry)
+                    {
+                        // The gate declined but the budget is not spent: hand the
+                        // call back to the model (without the verdict details, so
+                        // it cannot use the gate as an oracle) so it can try a
+                        // narrower variant. The next round re-screens the call.
+                        jevDeclineCount++;
+                        lastDeclinedCall = jevCallSignature;
+                        exitCode = -1;
+                        toolContent = ToolRegistry.FormatCommandResult(
+                            call.Name,
+                            string.Format(ToolApproval.GateDeniedFormat, jevDeclineCount, jevRetryLimit),
+                            exitCode
+                        );
                     }
                     else if (needsApproval)
                     {
@@ -1859,6 +1918,25 @@ public class LLMClient
         {
             Interlocked.Exchange(ref finished, 1);
         }
+    }
+
+    /// <summary>
+    /// The user's own request: the last message with the user role. Between
+    /// two tool calls the assistant's narration is not a goal statement, so it
+    /// is deliberately not used here.
+    /// </summary>
+    private static string GoalForDecision(List<ChatMessage> conversation)
+    {
+        if (conversation == null)
+            return string.Empty;
+
+        for (int i = conversation.Count - 1; i >= 0; i--)
+        {
+            if (string.Equals(conversation[i].Role, "user", StringComparison.OrdinalIgnoreCase))
+                return conversation[i].Content ?? string.Empty;
+        }
+
+        return string.Empty;
     }
 
     /// <summary>

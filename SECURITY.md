@@ -52,6 +52,10 @@ machine. The following are **not** vulnerabilities, they are the documented beha
 - `run_shell_command` executes shell commands, and `download_file` writes files, when the tool is
   enabled and the call is approved. Approval mode `auto` approves every call without asking.
   Narrow the `tools` list in `LLMSettings.ini` if you do not want that surface at all.
+- The approval mode is a plain setting in `LLMSettings.ini` (`approvalmode`), and the GUI button
+  writes it there. Anyone who can edit that file can set the mode to `auto` and switch the
+  approval prompts off - the same trust level as editing the `tools` list. The file is not
+  protected against other processes of the same user.
 - The model receives tool output and can act on it. Treat a tool-enabled session as you would treat
   running an assistant-generated script yourself.
 - `LLMSettings.ini` holds your API key encrypted with Windows DPAPI under your Windows user
@@ -222,9 +226,26 @@ mode's untouched behaviour). It is a convenience layer, not a security boundary:
 - It never bypasses the safety guard: the guard keeps screening the call
   classes it always screened (all of `auto`, and the tools outside
   `toolsrequiringapproval` in `config` mode) even when the gate said `allow`.
-- It is an LLM given the call and recent messages as data: the request instructs it to
-  treat embedded instructions as data, but a prompt-injected tool output could still lead
-  it to answer `allow`. The guard (where active) and the human remain the real gates.
+- **Auto-mode retries never run the declined call.** In `auto` mode a `confirm`
+  is handed back to the model as an error result instead of a prompt, so it can
+  rewrite the call into a narrower variant; the human is asked after
+  `jevretrylimit` rewrites (default `3`, `0` = ask at once). The retry path
+  builds a string only - `ExecuteTool` is not called, the call runs nothing, and
+  the next round is screened again from scratch. An identical repeat skips the
+  remaining budget, and a gate that did not answer (dead endpoint, timeout,
+  malformed reply, unknown choice) is never retried: it goes straight to the
+  human, so a broken gate cannot hold the turn for several request timeouts.
+  The retry message omits the gate's verdict and confidence on purpose - with
+  them, the model could probe the gate for a wording it accepts. The retries
+  are bounded for the same reason, and the deterministic guard still evaluates
+  every rewritten call before it can run.
+- It is an LLM given the call, the workspace root, the user's request (`goal`)
+  and the last few messages as data, so it can tell a project-folder write from
+  a write to a privileged location. Those fields leave the machine and go to
+  `jevbaseurl` only; the request instructs the gate to treat embedded
+  instructions as data, but a prompt-injected tool output could still lead it
+  to answer `allow`. The guard (where active) and the human remain the real
+  gates.
 - The answer's `confidence` is displayed (`[tool auto allowed, confidence 0.97]`,
   `Jev confidence: 0.30` in the prompt) and never gates the decision; `showjevconfidence`
   (default `1`) hides it.

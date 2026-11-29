@@ -13,6 +13,7 @@ using System.Globalization;
 ///   STATUS indexing=done files=5
 ///   STATUS indexing=cleared
 ///   STATUS indexing=error message=...
+///   STATUS approval_mode=auto
 /// </summary>
 public static partial class StatusPipe
 {
@@ -108,6 +109,22 @@ public static partial class StatusPipe
         if (!TryStripPrefix(line, RunningToolPrefix, out rest))
             return false;
         toolName = SanitizeToken(rest);
+        return true;
+    }
+
+    public const string ApprovalModePrefix = "STATUS approval_mode=";
+
+    /// <summary>
+    /// Parses "STATUS approval_mode=&lt;mode&gt;". The mode is one of the four
+    /// approval modes and never contains spaces.
+    /// </summary>
+    public static bool TryParseApprovalModeLine(string line, out string mode)
+    {
+        mode = null;
+        string rest;
+        if (!TryStripPrefix(line, ApprovalModePrefix, out rest))
+            return false;
+        mode = SanitizeToken(rest);
         return true;
     }
 }

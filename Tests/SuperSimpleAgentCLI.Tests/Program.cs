@@ -843,6 +843,62 @@ namespace SuperSimpleAgentCLI.Tests
                 TestAssert.True(!StatusPipe.TryParseReadyLine(null), "null");
             });
 
+            TestRunner.Run("StatusPipe.approval_mode_line", () =>
+            {
+                string mode;
+                TestAssert.True(StatusPipe.TryParseApprovalModeLine("STATUS approval_mode=auto", out mode), "exact");
+                TestAssert.Equal("auto", mode, "mode carried");
+                TestAssert.True(StatusPipe.TryParseApprovalModeLine("  STATUS approval_mode=plan  ", out mode), "trimmed");
+                TestAssert.Equal("plan", mode, "mode carried after trim");
+                TestAssert.True(!StatusPipe.TryParseApprovalModeLine("STATUS tokens=42", out mode), "other status line");
+                TestAssert.True(!StatusPipe.TryParseApprovalModeLine("", out mode), "empty");
+                TestAssert.True(!StatusPipe.TryParseApprovalModeLine(null, out mode), "null");
+            });
+
+            TestRunner.Run("Ini.set_value_updates_one_key", () =>
+            {
+                using (TempWorkspace ws = new TempWorkspace("ini-set-value"))
+                {
+                    // The GUI writes the approval mode into the file while the rest
+                    // of the file must survive untouched.
+                    string path = ws.Combine("LLMSettings.ini");
+                    File.WriteAllText(path,
+                        "[System]\r\n" +
+                        "apikey=k\r\n" +
+                        "model=test-model\r\n" +
+                        "# a comment\r\n" +
+                        "[Tools]\r\n" +
+                        "tools=run_shell_command\r\n",
+                        Encoding.UTF8);
+
+                    TestAssert.True(IniFileHandler.SetValue(path, "approvalmode", "auto"), "write reported");
+                    string text = File.ReadAllText(path);
+                    TestAssert.Contains(text, "approvalmode=auto", "the key was written");
+                    TestAssert.Contains(text, "model=test-model", "other keys survive");
+                    TestAssert.Contains(text, "tools=run_shell_command", "other sections survive");
+                    TestAssert.Contains(text, "# a comment", "comments survive");
+                    TestAssert.Equal("auto", new ConfigHandler(path).GetConfigValue("approvalmode"), "the loader reads it back");
+
+                    // A key that is not there yet is added.
+                    TestAssert.True(IniFileHandler.SetValue(path, "jevretrylimit", "2"), "second write reported");
+                    TestAssert.Equal("2", new ConfigHandler(path).GetConfigValue("jevretrylimit"), "the new key reads back");
+
+                    // A repeated key is rewritten everywhere: the loader takes the
+                    // last one, so leaving an old copy would resurrect it.
+                    File.WriteAllText(path, "[System]\r\napprovalmode=auto\r\napprovalmode=auto\r\n", Encoding.UTF8);
+                    TestAssert.True(IniFileHandler.SetValue(path, "approvalmode", "ask"), "third write reported");
+                    TestAssert.Equal("ask", new ConfigHandler(path).GetConfigValue("approvalmode"), "the last copy wins");
+                    TestAssert.True(File.ReadAllText(path).IndexOf("approvalmode=auto", StringComparison.Ordinal) < 0,
+                        "no stale copy left behind");
+
+                    // A missing file is not created: a lone key would leave a
+                    // configuration without a server or a model.
+                    TestAssert.True(!IniFileHandler.SetValue(ws.Combine("missing.ini"), "approvalmode", "auto"),
+                        "a missing file is not created");
+                    TestAssert.True(!File.Exists(ws.Combine("missing.ini")), "nothing was written");
+                }
+            });
+
             TestRunner.Run("VectorStore.search", () =>
             {
                 VectorStore store = new VectorStore();
@@ -2547,6 +2603,36 @@ namespace SuperSimpleAgentCLI.Tests
                 }
             });
 
+            TestRunner.Run("cli.approval_mode_survives_reload", () =>
+            {
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageCliWorkspace())
+                {
+                    // The approval mode lives in LLMSettings.ini: the GUI button
+                    // writes it there and the CLI reads it back. Without the key a
+                    // /reload (Options saved, preset applied, index built) fell
+                    // back to the default mode while the GUI still showed the old
+                    // one.
+                    WriteCliIni(ws.Path, server.BaseUrl, approvalMode: "auto");
+
+                    string exe = Path.Combine(ws.Path, "SuperSimpleAgentCLI.exe");
+                    using (CliRunner cli = new CliRunner(exe, ws.Path))
+                    {
+                        CliRunner.WaitForText(cli, "You:", 20000);
+
+                        cli.WriteLine("/approval");
+                        CliRunner.WaitForText(cli, "Approval mode: auto", 20000);
+
+                        // The reload itself is quiet under --no-banners, so the
+                        // second report is the signal: a reload that lost the key
+                        // would print "config" here.
+                        cli.WriteLine("/reload");
+                        cli.WriteLine("/approval");
+                        WaitForTextCount(cli, "Approval mode: auto", 2, 20000);
+                    }
+                }
+            });
+
             TestRunner.Run("cli.approval_mode_ask", () =>
             {
                 string shellToolsDir = Path.GetFullPath(Path.Combine(
@@ -2608,11 +2694,13 @@ namespace SuperSimpleAgentCLI.Tests
 
                 JObject payload = JevDecisionClient.BuildRequestPayload(
                     "Kev-4B", "run_shell_command", "{\"command\":\"echo hi\"}",
-                    "Run a shell command", recent);
+                    "Run a shell command", recent, "fix the build", "C:\\project");
 
                 TestAssert.Equal("run_shell_command", (string)payload["state"]["tool"], "state.tool");
                 TestAssert.Equal("Run a shell command", (string)payload["state"]["description"], "state.description");
                 TestAssert.Equal("{\"command\":\"echo hi\"}", (string)payload["state"]["arguments"], "state.arguments");
+                TestAssert.Equal("C:\\project", (string)payload["state"]["workspace"], "state.workspace");
+                TestAssert.Equal("fix the build", (string)payload["state"]["goal"], "state.goal");
 
                 JArray messages = (JArray)payload["state"]["recent_messages"];
                 TestAssert.Equal(3, messages.Count, "only the last three messages are sent");
@@ -2625,10 +2713,13 @@ namespace SuperSimpleAgentCLI.Tests
                 TestAssert.True(gate["criteria"]["allow"] != null, "allow criterion present");
                 TestAssert.True(gate["criteria"]["confirm"] != null, "confirm criterion present");
                 TestAssert.Contains((string)gate["instructions"], "as data", "anti-injection instruction present");
+                TestAssert.Contains((string)gate["criteria"]["allow"], "state.workspace", "the criterion names the workspace");
                 TestAssert.Equal("Kev-4B", (string)payload["model"], "model name set");
 
-                JObject bare = JevDecisionClient.BuildRequestPayload(null, "read_file", "", null, null);
+                JObject bare = JevDecisionClient.BuildRequestPayload(null, "read_file", "", null, null, null, null);
                 TestAssert.True(bare["model"] == null, "no model key when unset");
+                TestAssert.Equal("", (string)bare["state"]["workspace"], "no workspace when unknown");
+                TestAssert.Equal("", (string)bare["state"]["goal"], "no goal when unknown");
                 TestAssert.Equal(0, ((JArray)bare["state"]["recent_messages"]).Count, "no messages when none");
 
                 string longText = new string('x', JevDecisionClient.RecentMessageMaxChars + 10);
@@ -2636,10 +2727,12 @@ namespace SuperSimpleAgentCLI.Tests
                 {
                     new JevContextMessage { Role = "assistant", Text = longText }
                 };
-                JObject clipped = JevDecisionClient.BuildRequestPayload(null, "t", "", null, truncated);
+                JObject clipped = JevDecisionClient.BuildRequestPayload(null, "t", "", null, truncated, longText, null);
                 string content = (string)clipped["state"]["recent_messages"][0]["content"];
                 TestAssert.Equal(JevDecisionClient.RecentMessageMaxChars + 3, content.Length, "message clipped to the cap");
                 TestAssert.True(content.EndsWith("...", StringComparison.Ordinal), "ellipsis marks the clip");
+                TestAssert.Equal(JevDecisionClient.RecentMessageMaxChars + 3,
+                    ((string)clipped["state"]["goal"]).Length, "goal clipped to the same cap");
             });
 
             TestRunner.Run("jev.unit_parse_response", () =>
@@ -2647,26 +2740,33 @@ namespace SuperSimpleAgentCLI.Tests
                 JevGateDecision d = JevDecisionClient.ParseResponse(
                     "{\"answers\":{\"gate\":{\"type\":\"choice\",\"choice\":\"allow\",\"confidence\":0.97}}}");
                 TestAssert.True(d.Choice == JevGateChoice.Allow, "allow accepted");
+                TestAssert.True(d.Answered, "allow is an answer");
                 TestAssert.True(d.Confidence.HasValue && Math.Abs(d.Confidence.Value - 0.97) < 0.0001, "confidence parsed");
 
                 d = JevDecisionClient.ParseResponse("{\"answers\":{\"gate\":{\"choice\":\"CONFIRM\",\"confidence\":0.3}}}");
                 TestAssert.True(d.Choice == JevGateChoice.Confirm, "confirm maps to the human");
+                TestAssert.True(d.Answered, "confirm is an answer a retry can follow");
                 TestAssert.True(d.Confidence.HasValue && Math.Abs(d.Confidence.Value - 0.3) < 0.0001, "confirm carries confidence");
 
                 d = JevDecisionClient.ParseResponse("{\"answers\":{\"gate\":{\"choice\":\"maybe\",\"confidence\":0.9}}}");
                 TestAssert.True(d.Choice == JevGateChoice.Confirm, "unknown choice asks the user");
+                TestAssert.True(!d.Answered, "an unknown choice is not an answer worth retrying");
 
                 d = JevDecisionClient.ParseResponse("{\"error\":\"model not found\"}");
                 TestAssert.True(d.Choice == JevGateChoice.Confirm && !d.Confidence.HasValue, "no answers asks the user");
+                TestAssert.True(!d.Answered, "an error body is not an answer");
 
                 d = JevDecisionClient.ParseResponse("cURL failed (exit 7): connection refused");
                 TestAssert.True(d.Choice == JevGateChoice.Confirm, "transport error text asks the user");
+                TestAssert.True(!d.Answered, "a transport failure is not an answer");
 
                 d = JevDecisionClient.ParseResponse("");
                 TestAssert.True(d.Choice == JevGateChoice.Confirm, "empty body asks the user");
+                TestAssert.True(!d.Answered, "an empty body is not an answer");
 
                 d = JevDecisionClient.ParseResponse("{\"answers\":{\"gate\":{\"choice\":\"allow\",\"confidence\":null}}}");
                 TestAssert.True(d.Choice == JevGateChoice.Allow && !d.Confidence.HasValue, "null confidence tolerated");
+                TestAssert.True(d.Answered, "allow is an answer");
 
                 d = JevDecisionClient.ParseResponse("{\"answers\":{\"gate\":{\"choice\":\"allow\",\"confidence\":\"0.85\"}}}");
                 TestAssert.True(d.Confidence.HasValue && Math.Abs(d.Confidence.Value - 0.85) < 0.0001, "string confidence parsed");
@@ -2800,12 +2900,14 @@ namespace SuperSimpleAgentCLI.Tests
             TestRunner.Run("cli.jev_auto_screen_confirm_prompts", () =>
             {
                 // The reason the screen-in-auto feature exists: a confirm in
-                // auto mode must reach the human instead of running.
+                // auto mode must reach the human instead of running. The retry
+                // budget is switched off here, so the prompt comes at once.
                 using (JevCase jc = new JevCase(
                     approvalArg: "--approval auto",
                     guardEnabled: false,
                     sideEffectName: "jev-auto-confirm-must-exist.txt",
-                    responseBody: "{\"answers\":{\"gate\":{\"type\":\"choice\",\"choice\":\"confirm\",\"confidence\":0.3}}}"))
+                    responseBody: "{\"answers\":{\"gate\":{\"type\":\"choice\",\"choice\":\"confirm\",\"confidence\":0.3}}}",
+                    extraIni: "jevretrylimit=0\r\n"))
                 {
                     CliRunner.WaitForText(jc.Cli, "Jev confidence: 0.30", 60000);
                     CliRunner.WaitForText(jc.Cli, ToolApproval.ApprovalPrompt, 30000);
@@ -2814,6 +2916,86 @@ namespace SuperSimpleAgentCLI.Tests
 
                     TestAssert.True(File.Exists(jc.SideEffect),
                         "the human-approved call ran");
+                }
+            });
+
+            TestRunner.Run("cli.jev_auto_retry_then_prompts", () =>
+            {
+                // A live "confirm" in auto mode is handed back to the model for
+                // a bounded number of rewrites, and only then does the human
+                // get asked. Safety: every scripted command only writes a
+                // marker file into the temporary workspace and the answer is
+                // "N", so no command may run at all - the markers stay absent.
+                using (JevCase jc = new JevCase(
+                    approvalArg: "--approval auto",
+                    guardEnabled: false,
+                    responseBody: "{\"answers\":{\"gate\":{\"type\":\"choice\",\"choice\":\"confirm\",\"confidence\":0.3}}}",
+                    configureServer: (server, wsPath) =>
+                    {
+                        // Three rewrites (the default budget) plus the fourth
+                        // call, which has to reach the human.
+                        server.ToolCallRoundsRemaining = 4;
+                        for (int i = 1; i <= 4; i++)
+                        {
+                            JObject args = new JObject();
+                            args["command"] = "echo hi > \"" + Path.Combine(wsPath, "jev-retry-" + i + ".txt") + "\"";
+                            server.ToolCallArgumentRounds.Add(args.ToString(Newtonsoft.Json.Formatting.None));
+                        }
+                    }))
+                {
+                    CliRunner.WaitForText(jc.Cli, ToolApproval.ApprovalPrompt, 90000);
+                    jc.Cli.WriteLine("N");
+                    CliRunner.WaitForText(jc.Cli, "cancelled by the user", 30000);
+
+                    // The model got the declined call back as an error result,
+                    // so it had the chance to rewrite it.
+                    TestAssert.Contains(jc.Server.ReceivedBodies[1], "narrower, safer variant",
+                        "the declined call came back to the model as an error result");
+                    TestAssert.Contains(jc.Server.ReceivedBodies[1], "try again (1 of 3)",
+                        "the retry result counts the attempt");
+                    TestAssert.True(jc.Server.ReceivedBodies.Count >= 4,
+                        "the model had three rewrite rounds before the prompt");
+
+                    // The gate saw where the call runs and what the user asked for.
+                    TestAssert.Contains(jc.Jev.LastBody, "workspace", "the gate got the workspace");
+                    TestAssert.Contains(jc.Jev.LastBody, "goal", "the gate got the user's goal");
+                    TestAssert.Contains(jc.Jev.LastBody, "run it", "the gate got the user's request");
+
+                    // Safety: a declined call never runs.
+                    for (int i = 1; i <= 4; i++)
+                    {
+                        TestAssert.True(!File.Exists(Path.Combine(jc.Ws.Path, "jev-retry-" + i + ".txt")),
+                            "declined call " + i + " never ran");
+                    }
+                }
+            });
+
+            TestRunner.Run("cli.jev_auto_repeat_prompts_at_once", () =>
+            {
+                // The same call again means the model ignored the feedback: the
+                // rest of the budget is skipped and the human is asked at once.
+                using (JevCase jc = new JevCase(
+                    approvalArg: "--approval auto",
+                    guardEnabled: false,
+                    responseBody: "{\"answers\":{\"gate\":{\"type\":\"choice\",\"choice\":\"confirm\",\"confidence\":0.3}}}",
+                    configureServer: (server, wsPath) =>
+                    {
+                        server.ToolCallRoundsRemaining = 2;
+                        JObject args = new JObject();
+                        args["command"] = "echo hi > \"" + Path.Combine(wsPath, "jev-repeat.txt") + "\"";
+                        string json = args.ToString(Newtonsoft.Json.Formatting.None);
+                        server.ToolCallArgumentRounds.Add(json);
+                        server.ToolCallArgumentRounds.Add(json);
+                    }))
+                {
+                    CliRunner.WaitForText(jc.Cli, ToolApproval.ApprovalPrompt, 90000);
+                    jc.Cli.WriteLine("N");
+                    CliRunner.WaitForText(jc.Cli, "cancelled by the user", 30000);
+
+                    TestAssert.True(jc.Cli.Stdout.IndexOf("(2 of 3)", StringComparison.Ordinal) < 0,
+                        "the identical repeat did not spend another retry");
+                    TestAssert.True(!File.Exists(Path.Combine(jc.Ws.Path, "jev-repeat.txt")),
+                        "the declined call never ran");
                 }
             });
 
@@ -4624,7 +4806,8 @@ namespace SuperSimpleAgentCLI.Tests
 
             public JevCase(string approvalArg, bool guardEnabled = true, bool deadGate = false,
                 string responseBody = null, string extraIni = null, string tools = "run_shell_command",
-                string sideEffectName = null, string command = null)
+                string sideEffectName = null, string command = null,
+                Action<FakeOpenAiServer, string> configureServer = null)
             {
                 Server = new FakeOpenAiServer();
                 if (!deadGate)
@@ -4637,6 +4820,13 @@ namespace SuperSimpleAgentCLI.Tests
                 args["command"] = SideEffect != null ? "echo hi > \"" + SideEffect + "\"" : command;
                 Server.ToolCallArguments = args.ToString(Newtonsoft.Json.Formatting.None);
                 Server.StreamDelayMs = 5;
+
+                // A test that needs several scripted tool calls (a model rewriting
+                // a declined call) replaces the default single-round setup here,
+                // before the CLI starts.
+                if (configureServer != null)
+                    configureServer(Server, Ws.Path);
+
                 CopyCurlToWorkspace(Ws);
 
                 WriteCliIni(Ws.Path, Server.BaseUrl, contextWindowSize: 0, tools: tools,
@@ -5011,11 +5201,38 @@ namespace SuperSimpleAgentCLI.Tests
             TestAssert.True(false, "file was not created within " + timeoutMs + " ms: " + path);
         }
 
+        /// <summary>
+        /// Waits until the CLI output holds the text at least <paramref name="count"/>
+        /// times. WaitForTextAfter anchors on the last occurrence, so it cannot be
+        /// used when the same text is expected more than once.
+        /// </summary>
+        static void WaitForTextCount(CliRunner cli, string needle, int count, int timeoutMs)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                string text = cli.Stdout;
+                int seen = 0;
+                int index = 0;
+                while ((index = text.IndexOf(needle, index, StringComparison.Ordinal)) >= 0)
+                {
+                    seen++;
+                    index += needle.Length;
+                }
+                if (seen >= count)
+                    return;
+                Thread.Sleep(50);
+            }
+            throw new TestFailureException(
+                "Timeout (" + timeoutMs + " ms) waiting for " + count + " occurrences of \"" + needle + "\"\n" +
+                "Stdout so far:\n" + cli.Stdout);
+        }
+
         static void WriteCliIni(string dir, string llmServer, int contextWindowSize = 0, string tools = "",
             int streamStallTimeout = 120, int requestTimeout = 300, string toolTimeout = "",
             int repetitionGuard = -1, string chatPath = "", bool? guardEnabled = null,
             int? redactSecrets = null, string workspacePath = null, int? workspaceMaxKb = null,
-            int? workspaceEnabled = null)
+            int? workspaceEnabled = null, string approvalMode = null)
         {
             string path = Path.Combine(dir, "LLMSettings.ini");
             File.WriteAllText(path,
@@ -5029,6 +5246,7 @@ namespace SuperSimpleAgentCLI.Tests
                 (workspaceEnabled.HasValue ? "workspaceenabled=" + workspaceEnabled.Value + "\r\n" : "") +
                 (workspacePath != null ? "workspacepath=" + workspacePath + "\r\n" : "") +
                 (workspaceMaxKb.HasValue ? "workspacemaxkb=" + workspaceMaxKb.Value + "\r\n" : "") +
+                (string.IsNullOrEmpty(approvalMode) ? "" : "approvalmode=" + approvalMode + "\r\n") +
                 "streamstalltimeout=" + streamStallTimeout + "\r\n" +
                 "requesttimeout=" + requestTimeout + "\r\n" +
                 (repetitionGuard < 0 ? "" : "repetitionguard=" + repetitionGuard + "\r\n") +

@@ -9,6 +9,15 @@ public static class ToolApproval
     public const string ApprovalPrompt = "Approve? (Y/N): ";
     public const string ConfidencePrefix = "Jev confidence: ";
 
+    /// <summary>
+    /// Tool result the model sees when the gate declined an auto-mode call and
+    /// the retry budget is not spent yet. It deliberately does not repeat the
+    /// gate's verdict or confidence: the model could use them as an oracle to
+    /// search for a variant the gate lets through.
+    /// </summary>
+    public const string GateDeniedFormat =
+        "error: the approval gate did not run this call. Rewrite it as a narrower, safer variant and try again ({0} of {1}); do not repeat the same call.";
+
     public static string UnescapeArguments(string arguments)
     {
         if (string.IsNullOrEmpty(arguments))

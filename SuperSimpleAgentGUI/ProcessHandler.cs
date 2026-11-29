@@ -24,6 +24,9 @@ namespace SuperSimpleAgentGUI
         public event Action<string> RunningToolReceived;
         public event Action ReadyReceived;
 
+        /// <summary>Raised when the CLI reports the tool approval mode it runs in.</summary>
+        public event Action<string> ApprovalModeReceived;
+
         private readonly StringBuilder streamBuffer = new StringBuilder();
         private readonly char[] charBuffer = new char[256];
         private StatusPipeClient statusPipeClient;
@@ -92,6 +95,7 @@ namespace SuperSimpleAgentGUI
                 statusPipeClient.IndexingStatusReceived += OnIndexingStatusPipeReceived;
                 statusPipeClient.RunningToolReceived += OnRunningToolPipeReceived;
                 statusPipeClient.ReadyReceived += OnReadyPipeReceived;
+                statusPipeClient.ApprovalModeReceived += OnApprovalModePipeReceived;
                 statusPipeClient.Start();
 
                 ReadOutputLoop();
@@ -139,6 +143,11 @@ namespace SuperSimpleAgentGUI
             ReadyReceived?.Invoke();
         }
 
+        private void OnApprovalModePipeReceived(string mode)
+        {
+            ApprovalModeReceived?.Invoke(mode);
+        }
+
         private void DisposeStatusPipeClient()
         {
             if (statusPipeClient != null)
@@ -147,6 +156,7 @@ namespace SuperSimpleAgentGUI
                 statusPipeClient.IndexingStatusReceived -= OnIndexingStatusPipeReceived;
                 statusPipeClient.RunningToolReceived -= OnRunningToolPipeReceived;
                 statusPipeClient.ReadyReceived -= OnReadyPipeReceived;
+                statusPipeClient.ApprovalModeReceived -= OnApprovalModePipeReceived;
                 statusPipeClient.Dispose();
                 statusPipeClient = null;
             }

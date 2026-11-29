@@ -55,7 +55,8 @@ namespace SuperSimpleAgentGUI
             string llmServer,
             string model,
             string sysPrompt,
-            int contextWindowSize)
+            int contextWindowSize,
+            string approvalMode = "config")
         {
             var sections = new List<KeyValuePair<string, List<string>>>
             {
@@ -64,7 +65,7 @@ namespace SuperSimpleAgentGUI
                 // chatpath stays empty on a fresh install: the CLI detects the path from
                 // llmserver, which is right for every provider that keeps the version in
                 // the base URL.
-                new KeyValuePair<string, List<string>>("System", GetSystemSettings(apiKey, llmServer, string.Empty, model, sysPrompt, contextWindowSize)),
+                new KeyValuePair<string, List<string>>("System", GetSystemSettings(apiKey, llmServer, string.Empty, model, sysPrompt, contextWindowSize, approvalMode: approvalMode)),
                 new KeyValuePair<string, List<string>>("Workspace", GetDefaultWorkspaceSettings()),
                 new KeyValuePair<string, List<string>>("Tools", GetDefaultToolSettings()),
             };
@@ -80,9 +81,10 @@ namespace SuperSimpleAgentGUI
             int contextWindowSize,
             bool repetitionGuard = false,
             int requestTimeout = 300,
-            int streamStallTimeout = 120)
+            int streamStallTimeout = 120,
+            string approvalMode = null)
         {
-            return new List<string>
+            var lines = new List<string>
             {
                 "apikey=" + SecretProtector.Protect(apiKey),
                 "chatpath=" + (chatPath ?? string.Empty).Trim(),
@@ -94,6 +96,14 @@ namespace SuperSimpleAgentGUI
                 "streamstalltimeout=" + streamStallTimeout,
                 "sysprompt=\"" + EscapePromptForStorage(sysPrompt) + "\"",
             };
+
+            // The tool approval mode lives in the file: the CLI reads it back on
+            // /reload, so a save that dropped the key would silently reset the
+            // mode the user picked with the GUI button.
+            if (!string.IsNullOrEmpty(approvalMode))
+                lines.Add("approvalmode=" + approvalMode);
+
+            return lines;
         }
 
         public static List<string> GetWorkspaceSettings(
@@ -171,6 +181,9 @@ namespace SuperSimpleAgentGUI
                 "jevscreenask=1",
                 "jevscreenconfig=1",
                 "jevscreenauto=1",
+                // Auto mode hands a gate-declined call back to the model this many
+                // times before the human is asked. 0 restores the old behaviour.
+                "jevretrylimit=3",
             };
         }
     }

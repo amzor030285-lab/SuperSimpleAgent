@@ -879,6 +879,14 @@ public sealed class FakeOpenAiServer : IDisposable
     public string ToolCallArguments { get; set; }
 
     /// <summary>
+    /// Optional per-round arguments for the tool-call rounds: round N emits
+    /// entry N and the last entry repeats. Empty = <see cref="ToolCallArguments"/>
+    /// for every round. Lets a test script a model that rewrites its call
+    /// (for example after the gate declined it).
+    /// </summary>
+    public List<string> ToolCallArgumentRounds { get; private set; }
+
+    /// <summary>
     /// When true, the final SSE chunk carries a real usage.prompt_tokens computed from
     /// the request's message content at <see cref="UsageTokenRatio"/> tokens/char —
     /// simulating llama.cpp's final usage chunk so the CLI can recalibrate its counter.
@@ -923,6 +931,7 @@ public sealed class FakeOpenAiServer : IDisposable
         UsageTokenRatio = 0.48;
         StreamChunkChars = 16;
         ReceivedBodies = new List<string>();
+        ToolCallArgumentRounds = new List<string>();
         string baseUrl;
         _listener = TestHttpListener.StartLoopback(out baseUrl);
         BaseUrl = baseUrl;
@@ -1209,6 +1218,13 @@ public sealed class FakeOpenAiServer : IDisposable
         string args = string.IsNullOrEmpty(ToolCallArguments)
             ? "{\"command\":\"echo hi\"}"
             : ToolCallArguments;
+        if (ToolCallArgumentRounds != null && ToolCallArgumentRounds.Count > 0)
+        {
+            int roundIndex = _toolCallSeq - 1;
+            if (roundIndex >= ToolCallArgumentRounds.Count)
+                roundIndex = ToolCallArgumentRounds.Count - 1;
+            args = ToolCallArgumentRounds[roundIndex];
+        }
 
         ctx.Response.StatusCode = 200;
         ctx.Response.ContentType = "text/event-stream";

@@ -42,6 +42,22 @@ public sealed class StatusPipeServer : IDisposable
     }
 
     /// <summary>
+    /// Tells the GUI which tool approval mode the CLI is in, so the button in
+    /// the GUI shows the real state instead of the one it last asked for.
+    /// </summary>
+    public void PublishApprovalMode(string mode)
+    {
+        if (string.IsNullOrEmpty(mode))
+            return;
+
+        string safe = mode.Replace("\r", " ").Replace("\n", " ").Trim();
+        if (safe.Length == 0)
+            return;
+
+        PublishLine(StatusPipe.ApprovalModePrefix + safe);
+    }
+
+    /// <summary>
     /// Signals the GUI that the CLI is waiting for input (printed You:).
     /// Not deduped — consecutive prompts must each fire.
     /// </summary>
