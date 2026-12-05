@@ -33,6 +33,15 @@ from 2009) and nothing here rebuilds or updates them, so they do not pick up ups
 fixes. On modern Windows prefer a maintained build of the same tool; if you rely on a bundled
 one, follow that upstream project's advisories.
 
+The XP build of yt-dlp embeds `KERNELxp.dll`, a kernel32 compatibility layer built by the
+ReactOS/Wine teams (version resource: `Kernel32 API BASE COMPATIBILITY LAYER`, 1502 Win32
+exports such as `GetTickCount64` and `GetSystemTimePreciseAsFileTime`). PyInstaller extracts it
+to `%TEMP%\_MEI<random>\` on every launch, where Microsoft Defender's ML heuristic
+`Trojan:Win32/Wacatac.B!ml` repeatedly quarantines it. This is a false positive on the shim, not
+a file written by this project or a sign of compromise. The bundled EXE's SHA-256 is checked
+against the corresponding `yt-dlp_x86_winXP.exe` asset in nicolaasjan's GitHub release before it
+is put into `deps\`.
+
 ## Reporting a vulnerability
 
 Please report suspected vulnerabilities privately rather than in a public issue:

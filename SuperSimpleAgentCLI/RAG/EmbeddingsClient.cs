@@ -25,6 +25,9 @@ namespace SuperSimpleAgentCLI.RAG
         private readonly string _apiKey;
         private readonly string _model;
 
+        /// <summary>Configured embeddings model, used to invalidate stale indexes.</summary>
+        public string ModelName { get { return _model; } }
+
         public EmbeddingsClient(string endpoint, string apiKey, string model)
         {
             _endpoint = (endpoint ?? string.Empty).Trim();
@@ -47,6 +50,16 @@ namespace SuperSimpleAgentCLI.RAG
         }
 
         public List<float[]> EmbedBatch(IList<string> texts)
+        {
+            return EmbedBatch(texts, null);
+        }
+
+        /// <summary>
+        /// Same as <see cref="EmbedBatch(IList{string})"/>, but reports
+        /// (texts done, texts total) after every successful batch. One update per
+        /// batch keeps the status pipe from being flooded by per-text messages.
+        /// </summary>
+        public List<float[]> EmbedBatch(IList<string> texts, Action<int, int> onProgress)
         {
             List<float[]> results = new List<float[]>();
             if (texts == null || texts.Count == 0)
@@ -72,6 +85,9 @@ namespace SuperSimpleAgentCLI.RAG
                 float[][] batch = ParseBatch(json, count);
                 for (int i = 0; i < count; i++)
                     results.Add(batch[i]);
+
+                if (onProgress != null)
+                    onProgress(start + count, texts.Count);
             }
 
             return results;

@@ -186,7 +186,8 @@ namespace SuperSimpleAgentCLI
                     ? savedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm")
                     : "unknown";
                 double kb = (double)info.SizeBytes / 1024.0;
-                ChatOutput.WriteLine("  " + info.Name + "  (" + when + ", " + info.MessageCount + " messages, " + kb.ToString("F1") + " KB)");
+                string titled = string.IsNullOrEmpty(info.Title) ? string.Empty : "  -  " + info.Title;
+                ChatOutput.WriteLine("  " + info.Name + titled + "  (" + when + ", " + info.MessageCount + " messages, " + kb.ToString("F1") + " KB)");
             }
         }
 
@@ -327,6 +328,7 @@ namespace SuperSimpleAgentCLI
             // is scanned before the restore so the right conversation is loaded.
             string sessionTarget = "lastsession";
             bool explicitSession = false;
+            string sessionTitle = null;
             int sessionIndex = -1;
             for (int i = 0; i < args.Length; i++)
             {
@@ -362,12 +364,15 @@ namespace SuperSimpleAgentCLI
             // (which previously overwrote "lastsession" on the first new message).
             List<LLMClient.ChatMessage> restored = null;
             int restoredCount = 0;
-            if (SessionStore.Load(sessionsDir, sessionTarget, out restored)
+            if (SessionStore.Load(sessionsDir, sessionTarget, out restored, out sessionTitle)
                 && restored.Count > 0)
             {
                 conversation.AddRange(restored);
                 restoredCount = restored.Count;
             }
+            // The chat that is open right now: history RAG must never retrieve it
+            // as a "past" chat, whichever file it was saved under.
+            string activeSessionName = SessionStore.SanitizeName(sessionTarget);
 
             bool showBanners = true;
 
@@ -472,6 +477,7 @@ namespace SuperSimpleAgentCLI
 
                 // Combine all prompt parts into a single string separated by spaces
                 string textPrompt = string.Join(" ", promptParts.ToArray());
+                sessionTitle = SessionStore.MakeTitle(textPrompt);
 
                 bool runNonInteractive = promptParts.Count > 0 || base64Image != null || outputOnly;
                 if (runNonInteractive)
@@ -484,14 +490,15 @@ namespace SuperSimpleAgentCLI
                         assistantName,
                         enabledTools,
                         toolsRequiringApproval,
-                        outputOnly);
+                        outputOnly,
+                        activeSessionName);
 
                     // A one-shot run targets a dedicated session only when asked to
                     // (the in-app scheduler passes "--session"). The default one-shot
                     // behavior (no "--session") is left untouched.
                     if (explicitSession && conversation != null && conversation.Count > 0)
                         SessionStore.SaveCapped(sessionsDir, sessionTarget, conversation,
-                            SessionStore.MaxLastSessionBytes, out _);
+                            sessionTitle, SessionStore.MaxLastSessionBytes, out _);
                     return;
                 }
             }
@@ -563,6 +570,9 @@ namespace SuperSimpleAgentCLI
                 if (userInput == "/clear")
                 {
                     conversation.Clear();
+                    sessionTitle = null;
+                    // The cleared chat is no longer any saved session.
+                    activeSessionName = null;
                     // Also wipe the auto-saved last session on disk, otherwise
                     // the next startup (or a restarted GUI CLI process) would
                     // restore the conversation the user just cleared.
@@ -717,14 +727,30 @@ namespace SuperSimpleAgentCLI
                 {
                     string name = userInput.Length > 6 ? userInput.Substring(6).Trim() : string.Empty;
                     name = SessionStore.SanitizeName(name);
-                    if (string.IsNullOrEmpty(name) || name == "session")
+                    bool autoName = string.IsNullOrEmpty(name) || name == "session";
+                    if (autoName)
                     {
-                        name = "session_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                        string titled = SessionStore.SanitizeName(sessionTitle ?? string.Empty);
+                        name = string.IsNullOrEmpty(titled) || titled == "session"
+                            ? "session_" + DateTime.Now.ToString("yyyyMMdd_HHmmss")
+                            : titled;
+                    }
+                    if (autoName && !string.IsNullOrEmpty(sessionTitle))
+                    {
+                        // Two chats can open with the same line: never overwrite
+                        // an earlier save, give the newer one a numeric suffix.
+                        string baseName = name;
+                        int suffix = 2;
+                        while (File.Exists(Path.Combine(sessionsDir, name + ".json")))
+                            name = baseName + "-" + suffix++;
                     }
 
                     string fullPath;
-                    if (SessionStore.Save(sessionsDir, name, conversation, out fullPath))
+                    if (SessionStore.Save(sessionsDir, name, conversation, sessionTitle, out fullPath))
+                    {
+                        activeSessionName = name;
                         ChatOutput.WriteLine("Session saved: " + name);
+                    }
                     else
                         ChatOutput.WriteLine("Error: could not save session '" + name + "'.");
                     ChatOutput.MarkSeparated();
@@ -743,7 +769,8 @@ namespace SuperSimpleAgentCLI
                     }
 
                     List<LLMClient.ChatMessage> loaded;
-                    if (!SessionStore.Load(sessionsDir, sessionName, out loaded))
+                    string loadedTitle;
+                    if (!SessionStore.Load(sessionsDir, sessionName, out loaded, out loadedTitle))
                     {
                         ChatOutput.WriteLine("Error: could not read session '" + sessionName + "'.");
                         ChatOutput.MarkSeparated();
@@ -752,6 +779,8 @@ namespace SuperSimpleAgentCLI
 
                     conversation.Clear();
                     conversation.AddRange(loaded);
+                    sessionTitle = loadedTitle;
+                    activeSessionName = sessionName;
                     ChatOutput.WriteLine("Session loaded: " + sessionName + " (" + loaded.Count + " messages).");
                     client.PublishStatusTokens(
                         LLMClient.GetConversationCharacterCount(conversation) + client.GetBaseCharacterOverhead());
@@ -776,7 +805,12 @@ namespace SuperSimpleAgentCLI
                         continue;
                     }
                     if (SessionStore.Delete(sessionsDir, name))
+                    {
+                        if (string.Equals(activeSessionName, SessionStore.SanitizeName(name),
+                            StringComparison.OrdinalIgnoreCase))
+                            activeSessionName = null;
                         ChatOutput.WriteLine("Session deleted: " + SessionStore.SanitizeName(name));
+                    }
                     else
                         ChatOutput.WriteLine("Error: no session named '" + SessionStore.SanitizeName(name) + "'.");
                     ChatOutput.MarkSeparated();
@@ -786,16 +820,32 @@ namespace SuperSimpleAgentCLI
                 if (userInput == "/rename" || userInput.StartsWith("/rename "))
                 {
                     string rest = userInput.Length > 8 ? userInput.Substring(8).Trim() : string.Empty;
-                    int space = rest.IndexOf(' ');
-                    if (space <= 0)
+                    // Session names may contain spaces, so prefer the longest
+                    // existing name as the old one: "/rename my chat new name"
+                    // renames "my chat" to "new name".
+                    string oldName = null;
+                    string newName = null;
+                    List<SessionStore.SessionInfo> renameCandidates = SessionStore.List(sessionsDir);
+                    renameCandidates.Sort((a, b) => b.Name.Length.CompareTo(a.Name.Length));
+                    foreach (SessionStore.SessionInfo candidate in renameCandidates)
                     {
-                        ChatOutput.WriteLine("Usage: /rename old-name new-name");
-                        ChatOutput.MarkSeparated();
-                        continue;
+                        if (rest.StartsWith(candidate.Name + " ", StringComparison.OrdinalIgnoreCase))
+                        {
+                            oldName = candidate.Name;
+                            newName = rest.Substring(candidate.Name.Length + 1).Trim();
+                            break;
+                        }
                     }
-                    string oldName = rest.Substring(0, space).Trim();
-                    string newName = rest.Substring(space + 1).Trim();
-                    if (oldName.Length == 0 || newName.Length == 0)
+                    if (oldName == null)
+                    {
+                        int space = rest.IndexOf(' ');
+                        if (space > 0)
+                        {
+                            oldName = rest.Substring(0, space).Trim();
+                            newName = rest.Substring(space + 1).Trim();
+                        }
+                    }
+                    if (string.IsNullOrEmpty(oldName) || string.IsNullOrEmpty(newName))
                     {
                         ChatOutput.WriteLine("Usage: /rename old-name new-name");
                         ChatOutput.MarkSeparated();
@@ -803,7 +853,12 @@ namespace SuperSimpleAgentCLI
                     }
                     string error = SessionStore.Rename(sessionsDir, oldName, newName);
                     if (error == null)
+                    {
+                        if (string.Equals(activeSessionName, SessionStore.SanitizeName(oldName),
+                            StringComparison.OrdinalIgnoreCase))
+                            activeSessionName = SessionStore.SanitizeName(newName);
                         ChatOutput.WriteLine("Session renamed: " + SessionStore.SanitizeName(newName));
+                    }
                     else
                         ChatOutput.WriteLine("Error: " + error);
                     ChatOutput.MarkSeparated();
@@ -836,6 +891,9 @@ namespace SuperSimpleAgentCLI
                     textPrompt = userInput;
                 }
 
+                if (string.IsNullOrEmpty(sessionTitle) && !string.IsNullOrEmpty(textPrompt))
+                    sessionTitle = SessionStore.MakeTitle(textPrompt);
+
                 client.ProcessConversation(conversation,
                                 textPrompt,
                                 imageBase64,
@@ -843,7 +901,8 @@ namespace SuperSimpleAgentCLI
                                 assistantName,
                                 enabledTools,
                                 toolsRequiringApproval,
-                                false);
+                                false,
+                                activeSessionName);
 
                 // Keep the last session always available: after every completed turn
                 // the current conversation is mirrored into a reserved "lastsession"
@@ -856,7 +915,7 @@ namespace SuperSimpleAgentCLI
                 if (conversation != null && conversation.Count > 0)
                     SessionStore.SaveCapped(sessionsDir,
                         explicitSession ? sessionTarget : "lastsession", conversation,
-                        SessionStore.MaxLastSessionBytes, out _);
+                        sessionTitle, SessionStore.MaxLastSessionBytes, out _);
             }
         }
     }

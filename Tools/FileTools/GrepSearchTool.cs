@@ -29,7 +29,10 @@ namespace FileTools
                 }
 
                 StringBuilder args = new StringBuilder();
-                args.Append("-r ");
+                // -n keeps the line number in every hit: "path:line: text". The agent
+                // needs it to jump straight to the spot with read_file/edit_file
+                // instead of counting lines itself.
+                args.Append("-rn ");
 
                 if (!string.IsNullOrEmpty(caseInsensitive) &&
                     caseInsensitive.Trim().Equals("true", StringComparison.OrdinalIgnoreCase))

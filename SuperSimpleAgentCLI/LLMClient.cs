@@ -120,6 +120,25 @@ public class LLMClient
         List<string> toolsRequiringApproval,
         bool outputOnly)
     {
+        ProcessConversation(conversation, userMessage, image, imageMime, assistantName,
+            enabledTools, toolsRequiringApproval, outputOnly, null);
+    }
+
+    /// <summary>
+    /// Runs one user turn. excludeHistorySession is the name of the chat that is
+    /// currently open, so history RAG never retrieves it as a "past" chat.
+    /// </summary>
+    public void ProcessConversation(
+        List<ChatMessage> conversation,
+        string userMessage,
+        string image,
+        string imageMime,
+        string assistantName,
+        List<string> enabledTools,
+        List<string> toolsRequiringApproval,
+        bool outputOnly,
+        string excludeHistorySession)
+    {
         ChatBlockDisplayMode toolCallDisplay = config.GetChatBlockDisplayMode("toolcalldisplay", ChatBlockDisplayMode.Collapsed);
         ChatBlockDisplayMode toolOutputDisplay = config.GetChatBlockDisplayMode("tooloutputdisplay", ChatBlockDisplayMode.Shown);
         int maxConsecutiveFailedToolCalls = Math.Max(0, config.GetConfigInt("maxconsecutivefailedtoolcalls", 10));
@@ -179,7 +198,9 @@ public class LLMClient
         RagHost.WaitIfIndexing();
 
         string contentForLlm = userMessage;
-        if (config.GetConfigBool("ragEnabled", false))
+        bool fileRagEnabled = config.GetConfigBool("ragEnabled", false);
+        bool historyRagEnabled = config.GetConfigBool("historyragenabled", false);
+        if (fileRagEnabled || historyRagEnabled)
         {
             bool everyTurn = string.Equals(
                 config.GetConfigValue("ragRetrieveMode", "newchat"),
@@ -190,7 +211,8 @@ public class LLMClient
             // If RAG is enabled and the retrieve mode is set to every turn or it's a new chat, retrieve the context.
             if (everyTurn || isNewChat)
             {
-                AutoRagResult rag = AutoRagContext.TryRetrieve(config, userMessage, contentForLlm);
+                AutoRagResult rag = AutoRagContext.TryRetrieve(
+                    config, userMessage, contentForLlm, excludeHistorySession);
                 if (!outputOnly && !string.IsNullOrEmpty(rag.UserStatusLine))
                     ChatOutput.WriteLine(rag.UserStatusLine);
                 contentForLlm = rag.MergedPrompt;
@@ -854,11 +876,13 @@ public class LLMClient
     /// Last-resort pass: while the conversation still exceeds the critical threshold,
     /// truncate the single biggest message content to ~60% of the window so the outgoing
     /// request fits. Guarantees the turn continues even when one message alone is larger
-    /// than the context window.
+    /// than the context window. The newest user prompt is never the one we shrink: the
+    /// model must answer what was actually typed, not a clipped version of it.
     /// </summary>
     private void TruncateToFit(List<ChatMessage> conversation, int contextWindowSize)
     {
         int budgetChars = (int)(contextWindowSize * 0.6 / TokenEstimator.TokensPerCharacter);
+        int protectedIndex = LatestUserIndex(conversation);
         int guard = 0;
         while (UsageOf(conversation, contextWindowSize) >= TokenEstimator.AskUserThreshold && guard++ < 10)
         {
@@ -866,6 +890,8 @@ public class LLMClient
             int biggestLen = -1;
             for (int i = 0; i < conversation.Count; i++)
             {
+                if (i == protectedIndex)
+                    continue; // never clip the prompt the user just sent
                 ChatMessage message = conversation[i];
                 if (message.Content != null && message.Content.Length > biggestLen)
                 {
@@ -933,6 +959,19 @@ public class LLMClient
             summaryError = ex.Message;
         }
 
+        // No head to summarize: SummarizeHead returns a null summary with the whole
+        // conversation as the tail. Keep the chat as-is - a failed request (tail null)
+        // must still take the hard-truncation path below.
+        if (summary == null && recentTail != null && recentTail.Count == conversation.Count)
+        {
+            if (!outputOnly)
+                ChatOutput.WriteLine(printSummary
+                    ? "[Compaction: conversation fits in the keep window - nothing to summarize]"
+                    : "[Context usage high - nothing left to summarize]");
+            PublishStatusTokens(GetConversationCharacterCount(conversation) + GetBaseCharacterOverhead());
+            return;
+        }
+
         if (string.IsNullOrEmpty(summary))
         {
             // The summarize pass failed (model stalled / request error): fall back to a
@@ -948,9 +987,29 @@ public class LLMClient
         }
 
         conversation.Clear();
-        conversation.Add(new ChatMessage(
-            "user",
-            SessionStore.SummaryMarker + "\n" + summary + continueHint));
+
+        // When the verbatim tail starts with the user's prompt, fold the recap into
+        // that message instead of adding a second "user" message ahead of it: strict
+        // chat templates reject two user turns in a row. UserText keeps exactly what
+        // was typed for the UI, while Content carries the hidden recap as a prefix
+        // (the same shape an injected snapshot already has).
+        if (recentTail != null && recentTail.Count > 0 && recentTail[0].Role == "user")
+        {
+            ChatMessage first = recentTail[0];
+            if (string.IsNullOrEmpty(first.UserText)
+                && (first.Content == null
+                    || !first.Content.StartsWith(SessionStore.SummaryMarker, StringComparison.Ordinal)))
+                first.UserText = first.Content;
+            first.Content = SessionStore.SummaryMarker + "\n" + summary + continueHint
+                + "\n\n" + (first.Content ?? "");
+            recentTail[0] = first;
+        }
+        else
+        {
+            conversation.Add(new ChatMessage(
+                "user",
+                SessionStore.SummaryMarker + "\n" + summary + continueHint));
+        }
         if (recentTail != null)
             conversation.AddRange(recentTail);
 
@@ -1389,6 +1448,14 @@ public class LLMClient
     private string SummarizeHead(List<ChatMessage> conversation, out List<ChatMessage> recentTail)
     {
         int split = FindRecentSplitIndex(conversation);
+        if (split <= 0)
+        {
+            // Everything is in the keep window: no head to summarize. Report a full
+            // tail with a null summary so the caller skips the LLM call and the chat
+            // stays untouched.
+            recentTail = new List<ChatMessage>(conversation);
+            return null;
+        }
         recentTail = conversation.GetRange(split, conversation.Count - split);
 
         StringBuilder serialized = new StringBuilder();
@@ -1447,11 +1514,27 @@ public class LLMClient
         return count;
     }
 
+    /// Index of the newest message the user actually typed, or -1 when there is
+    /// none. Compaction must never summarize that message away: with a long agent
+    /// turn after it, a tail-sized boundary falls past the prompt and the model
+    /// would answer a paraphrase of what it was asked instead of the real text.
+    /// </summary>
+    private static int LatestUserIndex(List<ChatMessage> conversation)
+    {
+        for (int i = conversation.Count - 1; i >= 0; i--)
+        {
+            if (string.Equals(conversation[i].Role, "user", StringComparison.OrdinalIgnoreCase))
+                return i;
+        }
+        return -1;
+    }
+
     /// <summary>
     /// Index where the recent tail starts: the newest messages totalling up to
     /// SummaryKeepRecentTokens tokens stay verbatim. The boundary is pushed back
     /// when it would cut a tool group (a "tool" result left in the tail without
-    /// its assistant tool-call message would break the OpenAI payload).
+    /// its assistant tool-call message would break the OpenAI payload), and never
+    /// past the latest user prompt.
     /// </summary>
     private static int FindRecentSplitIndex(List<ChatMessage> conversation)
     {
@@ -1473,6 +1556,12 @@ public class LLMClient
 
         while (split > 0 && conversation[split].Role == "tool")
             split--;
+
+        // A long assistant/tool run after the prompt can push the boundary past it.
+        // Move the cut up to the prompt so its exact text stays in the verbatim tail.
+        int latestUser = LatestUserIndex(conversation);
+        if (latestUser >= 0 && split > latestUser)
+            split = latestUser;
 
         return split;
     }

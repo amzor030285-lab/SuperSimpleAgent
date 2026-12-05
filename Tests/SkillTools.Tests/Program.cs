@@ -1,4 +1,5 @@
 using Newtonsoft.Json.Linq;
+using System;
 using System.IO;
 
 namespace SkillTools.Tests
@@ -67,6 +68,54 @@ namespace SkillTools.Tests
                     ToolInvokeResult remove = ToolClient.InvokeProduct(Exe, "remove_skill",
                         new JObject { ["name"] = "demo" }, config);
                     TestAssert.Equal(0, remove.ExitCode, "remove");
+                });
+
+                TestRunner.Run("context_self_improvement_default_on", () =>
+                {
+                    string dir = ws.Combine("context-default");
+                    Directory.CreateDirectory(dir);
+
+                    ToolInvokeResult ctx = ToolClient.InvokeProduct(Exe, "get_skills_context",
+                        new JObject(), new JObject { ["skillsDirectory"] = dir });
+                    TestAssert.Equal(0, ctx.ExitCode, "context");
+                    TestAssert.Contains(ctx.Text, "(no skills installed)", "empty folder");
+                    TestAssert.Contains(ctx.Text, "save it before the final reply", "rule on by default");
+                });
+
+                TestRunner.Run("context_self_improvement_off", () =>
+                {
+                    string dir = ws.Combine("context-off");
+                    Directory.CreateDirectory(dir);
+
+                    ToolInvokeResult ctx = ToolClient.InvokeProduct(Exe, "get_skills_context",
+                        new JObject(),
+                        new JObject { ["skillsDirectory"] = dir, ["selfImprovement"] = "0" });
+                    TestAssert.Equal(0, ctx.ExitCode, "context");
+                    TestAssert.True(
+                        ctx.Text.IndexOf("save it before the final reply", StringComparison.Ordinal) < 0,
+                        "rule must be absent when selfImprovement=0, got: " + ctx.Text);
+                });
+
+                TestRunner.Run("context_lists_skill_with_rule", () =>
+                {
+                    string dir = ws.Combine("context-skill");
+                    Directory.CreateDirectory(dir);
+                    JObject cfg = new JObject { ["skillsDirectory"] = dir };
+
+                    ToolInvokeResult create = ToolClient.InvokeProduct(Exe, "create_skill",
+                        new JObject
+                        {
+                            ["name"] = "deploy-staging",
+                            ["description"] = "Deploy the staging server",
+                            ["instructions"] = "Run the deploy."
+                        }, cfg);
+                    TestAssert.Equal(0, create.ExitCode, "create");
+
+                    ToolInvokeResult ctx = ToolClient.InvokeProduct(Exe, "get_skills_context",
+                        new JObject(), cfg);
+                    TestAssert.Equal(0, ctx.ExitCode, "context");
+                    TestAssert.Contains(ctx.Text, "deploy-staging", "skill listed");
+                    TestAssert.Contains(ctx.Text, "save it before the final reply", "rule on");
                 });
             }
         }

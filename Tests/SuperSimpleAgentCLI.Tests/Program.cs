@@ -5,6 +5,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -841,6 +843,105 @@ namespace SuperSimpleAgentCLI.Tests
                 TestAssert.True(!StatusPipe.TryParseReadyLine("STATUS tokens=42"), "not ready");
                 TestAssert.True(!StatusPipe.TryParseReadyLine(""), "empty");
                 TestAssert.True(!StatusPipe.TryParseReadyLine(null), "null");
+            });
+
+            TestRunner.Run("status_pipe_embedding_roundtrip", () =>
+            {
+                string line = StatusPipe.FormatIndexingEmbedding(32, 128);
+                IndexingStatusEvent status;
+                TestAssert.True(StatusPipe.TryParseIndexingLine(line, out status), "embedding line parsed");
+                TestAssert.Equal(StatusPipe.IndexingPhaseEmbedding, status.Phase, "phase");
+                TestAssert.Equal(32, status.Current, "current");
+                TestAssert.Equal(128, status.Total, "total");
+                TestAssert.Equal(line, status.RawLine, "raw line");
+                TestAssert.True(
+                    StatusPipe.TryParseIndexingLine(
+                        StatusPipe.FormatIndexingProgress(1, 2, "file.txt"), out status),
+                    "progress line still parses");
+                TestAssert.Equal(StatusPipe.IndexingPhaseProgress, status.Phase,
+                    "progress phase is not confused with embedding");
+            });
+
+            TestRunner.Run("rag.embedding_progress_reported", () =>
+            {
+                using (FakeEmbeddingsServer embeddings = new FakeEmbeddingsServer())
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageCliWorkspace())
+                {
+                    string knowledge = Path.Combine(ws.Path, "knowledge");
+                    Directory.CreateDirectory(knowledge);
+                    File.WriteAllText(Path.Combine(knowledge, "one.txt"),
+                        "a single chunk of text", new UTF8Encoding(false));
+                    WriteCliIni(ws.Path, server.BaseUrl, contextWindowSize: 0);
+                    File.AppendAllText(Path.Combine(ws.Path, "LLMSettings.ini"),
+                        "\r\n[RAG]\r\nragenabled=1\r\n"
+                        + "embeddingsendpoint=" + embeddings.BaseUrl + "\r\n"
+                        + "embeddingsapikey=test-key\r\n"
+                        + "embeddingsmodel=test-model\r\n");
+
+                    string exe = Path.Combine(ws.Path, "SuperSimpleAgentCLI.exe");
+                    using (CliRunner cli = new CliRunner(exe, ws.Path))
+                    {
+                        CliRunner.WaitForText(cli, "You:", 20000);
+
+                        List<string> statusLines = new List<string>();
+                        object statusLock = new object();
+                        using (NamedPipeClientStream pipe = new NamedPipeClientStream(
+                            ".", StatusPipe.GetPipeName(cli.Id), PipeDirection.In))
+                        {
+                            pipe.Connect(10000);
+                            Thread reader = new Thread(delegate()
+                            {
+                                try
+                                {
+                                    using (StreamReader r = new StreamReader(pipe, Encoding.UTF8))
+                                    {
+                                        string line;
+                                        while ((line = r.ReadLine()) != null)
+                                            lock (statusLock) statusLines.Add(line);
+                                    }
+                                }
+                                catch { }
+                            });
+                            reader.IsBackground = true;
+                            reader.Start();
+
+                            cli.WriteLine("/buildindex");
+                            DateTime deadline = DateTime.UtcNow.AddSeconds(30);
+                            while (DateTime.UtcNow < deadline)
+                            {
+                                lock (statusLock)
+                                {
+                                    if (statusLines.Exists(delegate(string line)
+                                        {
+                                            return line.IndexOf("STATUS indexing=done",
+                                                StringComparison.Ordinal) >= 0;
+                                        }))
+                                        break;
+                                }
+                                Thread.Sleep(50);
+                            }
+
+                            List<string> embeddingLines = new List<string>();
+                            lock (statusLock)
+                            {
+                                foreach (string line in statusLines)
+                                {
+                                    if (line.IndexOf("STATUS indexing=embedding",
+                                        StringComparison.Ordinal) >= 0)
+                                        embeddingLines.Add(line);
+                                }
+                            }
+                            TestAssert.Equal(2, embeddingLines.Count,
+                                "exactly two embedding events (start + one batch)");
+                            TestAssert.True(embeddingLines[0].IndexOf("current=0 total=1",
+                                StringComparison.Ordinal) >= 0, "embedding starts at 0/1: " + embeddingLines[0]);
+                            TestAssert.True(embeddingLines[1].IndexOf("current=1 total=1",
+                                StringComparison.Ordinal) >= 0, "embedding ends at 1/1: " + embeddingLines[1]);
+                            TestAssert.Equal(1, embeddings.RequestCount, "one embeddings batch request");
+                        }
+                    }
+                }
             });
 
             TestRunner.Run("StatusPipe.approval_mode_line", () =>
@@ -1803,6 +1904,283 @@ namespace SuperSimpleAgentCLI.Tests
                         // No-keyword load picks the most recent session.
                         cli.WriteLine("/load");
                         CliRunner.WaitForText(cli, "Session loaded: session_", 15000);
+                    }
+                }
+            });
+
+            TestRunner.Run("cli.session_title_from_first_prompt", () =>
+            {
+                const string expected = "alpha beta gamma delta epsilon zeta eta theta iota kappa...";
+                TestAssert.Equal(expected,
+                    SessionStore.MakeTitle(
+                        "alpha   beta\n gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma"),
+                    "long prompt collapsed and cut at a word boundary");
+                TestAssert.Equal("short line", SessionStore.MakeTitle("  short   line  "), "short prompt");
+                TestAssert.Equal(null, SessionStore.MakeTitle("   "), "empty prompt has no title");
+
+                using (TempWorkspace legacy = new TempWorkspace("legacy-title"))
+                {
+                    string dir = Path.Combine(legacy.Path, "sessions");
+                    Directory.CreateDirectory(dir);
+                    File.WriteAllText(Path.Combine(dir, "old.json"),
+                        "{\"Version\":1,\"SavedAtUtc\":\"2026-01-01T00:00:00Z\",\"Messages\":["
+                        + "{\"Role\":\"user\",\"Content\":\"legacy prompt\\nsecond line\"}]}",
+                        Encoding.UTF8);
+                    List<object> loaded;
+                    string legacyTitle;
+                    TestAssert.True(SessionStore.Load(dir, "old", out loaded, out legacyTitle),
+                        "pre-title session loads");
+                    TestAssert.Equal("legacy prompt second line", legacyTitle,
+                        "legacy title derived on Load, not only on List");
+                }
+
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageCliWorkspace())
+                {
+                    server.StreamDelayMs = 5;
+                    WriteCliIni(ws.Path, server.BaseUrl);
+                    string exe = Path.Combine(ws.Path, "SuperSimpleAgentCLI.exe");
+                    using (CliRunner cli = new CliRunner(exe, ws.Path))
+                    {
+                        CliRunner.WaitForText(cli, "You:", 20000);
+                        cli.WriteLine(
+                            "alpha   beta<<NEWLINE>> gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma");
+                        CliRunner.WaitForText(cli, server.FixedReply, 30000);
+                        CliRunner.WaitForText(cli, "You:", 15000);
+                        cli.WriteLine("/save titled");
+                        CliRunner.WaitForText(cli, "Session saved: titled", 15000);
+
+                        string json = File.ReadAllText(
+                            Path.Combine(ws.Path, "sessions", "titled.json"), Encoding.UTF8);
+                        JObject envelope = JObject.Parse(json);
+                        TestAssert.Equal(expected, (string)envelope["Title"], "title stored in envelope");
+                    }
+                }
+            });
+
+            TestRunner.Run("cli.save_uses_title_as_file_name", () =>
+            {
+                const string title = "opening line for this chat";
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageCliWorkspace())
+                {
+                    server.StreamDelayMs = 5;
+                    WriteCliIni(ws.Path, server.BaseUrl);
+                    string exe = Path.Combine(ws.Path, "SuperSimpleAgentCLI.exe");
+                    using (CliRunner cli = new CliRunner(exe, ws.Path))
+                    {
+                        CliRunner.WaitForText(cli, "You:", 20000);
+                        cli.WriteLine(title);
+                        CliRunner.WaitForText(cli, server.FixedReply, 30000);
+                        CliRunner.WaitForText(cli, "You:", 15000);
+
+                        cli.WriteLine("/save");
+                        CliRunner.WaitForText(cli, "Session saved: " + title, 15000);
+                        string first = Path.Combine(ws.Path, "sessions", title + ".json");
+                        TestAssert.True(File.Exists(first), "title used as the file name");
+
+                        cli.WriteLine("/save");
+                        CliRunner.WaitForText(cli, "Session saved: " + title + "-2", 15000);
+                        TestAssert.True(File.Exists(Path.Combine(ws.Path, "sessions", title + "-2.json")),
+                            "second autosave gets a suffix instead of overwriting");
+
+                        cli.WriteLine("/sessions");
+                        CliRunner.WaitForText(cli, "  " + title + "  -  " + title, 15000);
+                    }
+                }
+            });
+
+            TestRunner.Run("cli.rename_accepts_spaces_in_names", () =>
+            {
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageCliWorkspace())
+                {
+                    server.StreamDelayMs = 5;
+                    WriteCliIni(ws.Path, server.BaseUrl);
+                    string sessionsDir = Path.Combine(ws.Path, "sessions");
+                    Directory.CreateDirectory(sessionsDir);
+                    File.WriteAllText(Path.Combine(sessionsDir, "my chat.json"),
+                        "{\"Version\":1,\"Messages\":[{\"Role\":\"user\",\"Content\":\"hi\"}]}",
+                        Encoding.UTF8);
+                    string exe = Path.Combine(ws.Path, "SuperSimpleAgentCLI.exe");
+                    using (CliRunner cli = new CliRunner(exe, ws.Path))
+                    {
+                        CliRunner.WaitForText(cli, "You:", 20000);
+                        cli.WriteLine("/rename my chat renamed chat");
+                        CliRunner.WaitForText(cli, "Session renamed: renamed chat", 15000);
+                        TestAssert.True(File.Exists(Path.Combine(sessionsDir, "renamed chat.json")),
+                            "space-containing session name renamed");
+                        TestAssert.True(!File.Exists(Path.Combine(sessionsDir, "my chat.json")),
+                            "old file is gone");
+                    }
+                }
+            });
+
+            TestRunner.Run("history_rag_indexes_sessions", () =>
+            {
+                using (FakeEmbeddingsServer embeddings = new FakeEmbeddingsServer())
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageCliWorkspace())
+                {
+                    string sessionsDir = Path.Combine(ws.Path, "sessions");
+                    Directory.CreateDirectory(sessionsDir);
+                    File.WriteAllText(Path.Combine(sessionsDir, "oldchat.json"),
+                        "{\"Version\":1,\"Messages\":["
+                        + "{\"Role\":\"user\",\"Content\":\"index-me marker alpha\"},"
+                        + "{\"Role\":\"assistant\",\"Content\":\"stored answer alpha\"}]}", Encoding.UTF8);
+                    WriteCliIni(ws.Path, server.BaseUrl);
+                    EnableHistoryRag(ws.Path, embeddings.BaseUrl);
+
+                    string exe = Path.Combine(ws.Path, "SuperSimpleAgentCLI.exe");
+                    using (CliRunner cli = new CliRunner(exe, ws.Path))
+                    {
+                        CliRunner.WaitForText(cli, "You:", 20000);
+                        cli.WriteLine("what did we decide");
+                        WaitForRequestCount(server, 1, 30000);
+                    }
+
+                    string vectorPath = Path.Combine(ws.Path, "rag-index", "history", "vectors.bin");
+                    TestAssert.True(File.Exists(vectorPath), "history vector index written");
+                    string manifest = File.ReadAllText(
+                        Path.Combine(ws.Path, "rag-index", "history", "manifest.json"));
+                    TestAssert.True(manifest.Contains("\"Count\":1"), "one pair indexed: " + manifest);
+                }
+            });
+
+            TestRunner.Run("history_rag_returns_other_chat", () =>
+            {
+                using (FakeEmbeddingsServer embeddings = new FakeEmbeddingsServer())
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageCliWorkspace())
+                {
+                    string sessionsDir = Path.Combine(ws.Path, "sessions");
+                    Directory.CreateDirectory(sessionsDir);
+                    File.WriteAllText(Path.Combine(sessionsDir, "oldchat.json"),
+                        "{\"Version\":1,\"Messages\":["
+                        + "{\"Role\":\"user\",\"Content\":\"past-chat-only marker\"},"
+                        + "{\"Role\":\"assistant\",\"Content\":\"the earlier answer\"}]}", Encoding.UTF8);
+                    WriteCliIni(ws.Path, server.BaseUrl);
+                    EnableHistoryRag(ws.Path, embeddings.BaseUrl);
+                    server.StreamDelayMs = 5;
+
+                    string exe = Path.Combine(ws.Path, "SuperSimpleAgentCLI.exe");
+                    using (CliRunner cli = new CliRunner(exe, ws.Path))
+                    {
+                        CliRunner.WaitForText(cli, "You:", 20000);
+                        cli.WriteLine("recall the earlier decision");
+                        WaitForRequestCount(server, 1, 30000);
+                        TestAssert.Contains(server.ReceivedBodies[0], "past-chat-only marker",
+                            "relevant excerpt from another chat is injected as hidden context");
+                        TestAssert.Contains(server.ReceivedBodies[0], "---Past Chat Context---",
+                            "hidden context block is present");
+                        CliRunner.WaitForText(cli, "You:", 15000);
+                    }
+                }
+            });
+
+            TestRunner.Run("history_rag_skips_current_session", () =>
+            {
+                using (FakeEmbeddingsServer embeddings = new FakeEmbeddingsServer())
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageCliWorkspace())
+                {
+                    string sessionsDir = Path.Combine(ws.Path, "sessions");
+                    Directory.CreateDirectory(sessionsDir);
+                    File.WriteAllText(Path.Combine(sessionsDir, "lastsession.json"),
+                        "{\"Version\":1,\"Messages\":["
+                        + "{\"Role\":\"user\",\"Content\":\"current-chat-only marker\"},"
+                        + "{\"Role\":\"assistant\",\"Content\":\"current answer\"}]}", Encoding.UTF8);
+                    File.WriteAllText(Path.Combine(sessionsDir, "oldchat.json"),
+                        "{\"Version\":1,\"Messages\":["
+                        + "{\"Role\":\"user\",\"Content\":\"other-session-only marker\"},"
+                        + "{\"Role\":\"assistant\",\"Content\":\"other answer\"}]}", Encoding.UTF8);
+                    WriteCliIni(ws.Path, server.BaseUrl);
+                    EnableHistoryRag(ws.Path, embeddings.BaseUrl);
+                    // This test starts from a restored lastsession, so force the
+                    // retrieval ladder to run on the first turn.
+                    File.AppendAllText(Path.Combine(ws.Path, "LLMSettings.ini"),
+                        "\r\nragretrievemode=everyturn\r\n");
+                    server.StreamDelayMs = 5;
+
+                    string exe = Path.Combine(ws.Path, "SuperSimpleAgentCLI.exe");
+                    using (CliRunner cli = new CliRunner(exe, ws.Path))
+                    {
+                        CliRunner.WaitForText(cli, "You:", 20000);
+                        cli.WriteLine("recall something");
+                        WaitForRequestCount(server, 1, 30000);
+                        string body = server.ReceivedBodies[0];
+                        int blockStart = body.IndexOf("---Past Chat Context---", StringComparison.Ordinal);
+                        TestAssert.True(blockStart >= 0, "past-chat context block injected");
+                        int blockEnd = body.IndexOf("---End Past Chat Context---",
+                            blockStart, StringComparison.Ordinal);
+                        string block = body.Substring(blockStart, blockEnd - blockStart);
+                        TestAssert.Contains(block, "other-session-only marker",
+                            "the other saved chat is retrieved");
+                        TestAssert.True(block.IndexOf("current-chat-only marker",
+                                StringComparison.Ordinal) < 0,
+                            "the current chat is never injected as past-chat context");
+                        string manifest = File.ReadAllText(
+                            Path.Combine(ws.Path, "rag-index", "history", "manifest.json"));
+                        TestAssert.True(manifest.Contains("\"Count\":1"),
+                            "only the other session was indexed: " + manifest);
+                    }
+                }
+            });
+
+            TestRunner.Run("history_rag_skips_active_chat", () =>
+            {
+                using (FakeEmbeddingsServer embeddings = new FakeEmbeddingsServer())
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageCliWorkspace())
+                {
+                    string sessionsDir = Path.Combine(ws.Path, "sessions");
+                    Directory.CreateDirectory(sessionsDir);
+                    File.WriteAllText(Path.Combine(sessionsDir, "activechat.json"),
+                        "{\"Version\":1,\"Messages\":["
+                        + "{\"Role\":\"user\",\"Content\":\"active-chat-only marker\"},"
+                        + "{\"Role\":\"assistant\",\"Content\":\"active answer\"}]}", Encoding.UTF8);
+                    File.WriteAllText(Path.Combine(sessionsDir, "otherchat.json"),
+                        "{\"Version\":1,\"Messages\":["
+                        + "{\"Role\":\"user\",\"Content\":\"other-chat marker\"},"
+                        + "{\"Role\":\"assistant\",\"Content\":\"other answer\"}]}", Encoding.UTF8);
+                    File.WriteAllText(Path.Combine(sessionsDir, "anotherchat.json"),
+                        "{\"Version\":1,\"Messages\":["
+                        + "{\"Role\":\"user\",\"Content\":\"another-chat marker\"},"
+                        + "{\"Role\":\"assistant\",\"Content\":\"another answer\"}]}", Encoding.UTF8);
+                    WriteCliIni(ws.Path, server.BaseUrl);
+                    EnableHistoryRag(ws.Path, embeddings.BaseUrl);
+                    // The loaded chat is not a new chat, so force retrieval on this turn.
+                    File.AppendAllText(Path.Combine(ws.Path, "LLMSettings.ini"),
+                        "\r\nragretrievemode=everyturn\r\n");
+                    server.StreamDelayMs = 5;
+
+                    string exe = Path.Combine(ws.Path, "SuperSimpleAgentCLI.exe");
+                    using (CliRunner cli = new CliRunner(exe, ws.Path))
+                    {
+                        CliRunner.WaitForText(cli, "You:", 20000);
+                        cli.WriteLine("/load activechat");
+                        CliRunner.WaitForText(cli, "Session loaded: activechat", 20000);
+                        cli.WriteLine("recall something");
+                        WaitForRequestCount(server, 1, 30000);
+                        string body = server.ReceivedBodies[0];
+                        int blockStart = body.IndexOf("---Past Chat Context---", StringComparison.Ordinal);
+                        TestAssert.True(blockStart >= 0, "past-chat context block injected");
+                        int blockEnd = body.IndexOf("---End Past Chat Context---",
+                            blockStart, StringComparison.Ordinal);
+                        string block = body.Substring(blockStart, blockEnd - blockStart);
+                        // Both other chats must be retrievable: each pair's position
+                        // is stored inside its own session, not in the combined batch.
+                        TestAssert.Contains(block, "other-chat marker",
+                            "a saved chat is retrieved");
+                        TestAssert.Contains(block, "another-chat marker",
+                            "a second saved chat is retrieved too");
+                        TestAssert.True(block.IndexOf("active-chat-only marker",
+                                StringComparison.Ordinal) < 0,
+                            "the open chat is never retrieved as its own past");
+                        string manifest = File.ReadAllText(
+                            Path.Combine(ws.Path, "rag-index", "history", "manifest.json"));
+                        TestAssert.True(manifest.Contains("\"Count\":2"),
+                            "only the two past chats are indexed: " + manifest);
                     }
                 }
             });
@@ -4193,6 +4571,106 @@ namespace SuperSimpleAgentCLI.Tests
                 }
             });
 
+            TestRunner.Run("cli.compact_keeps_latest_prompt_verbatim", () =>
+            {
+                const string marker = "PROMPT_MARKER_KEEP_VERBATIM";
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageCliWorkspace())
+                {
+                    WriteCompactionSession(ws, "longturn", marker);
+                    WriteCliIni(ws.Path, server.BaseUrl, contextWindowSize: 0);
+                    string exe = Path.Combine(ws.Path, "SuperSimpleAgentCLI.exe");
+                    using (CliRunner cli = new CliRunner(exe, ws.Path))
+                    {
+                        CliRunner.WaitForText(cli, "You:", 20000);
+                        cli.WriteLine("/load longturn");
+                        CliRunner.WaitForText(cli, "Session loaded: longturn", 15000);
+
+                        // The tail-sized boundary lands after the prompt because the
+                        // assistant/tool run is huge. The prompt must not be summarized.
+                        cli.WriteLine("/compactfull");
+                        CliRunner.WaitForText(cli, "[Conversation compacted]", 30000);
+                        WaitForRequestCount(server, 1, 30000);
+                        TestAssert.True(
+                            server.ReceivedBodies[0].IndexOf(marker, StringComparison.Ordinal) < 0,
+                            "summary request must not carry the latest prompt");
+
+                        cli.WriteLine("continue");
+                        WaitForRequestCount(server, 2, 30000);
+                        string finalBody = server.ReceivedBodies[1];
+                        TestAssert.Contains(finalBody, marker,
+                            "the next request carries the prompt exactly as typed");
+                    }
+                }
+            });
+
+            TestRunner.Run("cli.compact_does_not_summarize_alone_prompt", () =>
+            {
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageCliWorkspace())
+                {
+                    StringBuilder big = new StringBuilder();
+                    for (int i = 0; i < 4000; i++)
+                        big.Append("long-prompt-only ");
+                    string sessionJson =
+                        "{\"Version\":1,\"SavedAtUtc\":\"2026-01-01T00:00:00Z\",\"Messages\":[" +
+                        "{\"Role\":\"user\",\"Content\":\"" + big + "\",\"ToolCalls\":[]}]}";
+                    string sessionsDir = Path.Combine(ws.Path, "sessions");
+                    Directory.CreateDirectory(sessionsDir);
+                    File.WriteAllText(Path.Combine(sessionsDir, "alone.json"), sessionJson, Encoding.UTF8);
+
+                    WriteCliIni(ws.Path, server.BaseUrl, contextWindowSize: 0);
+                    string exe = Path.Combine(ws.Path, "SuperSimpleAgentCLI.exe");
+                    using (CliRunner cli = new CliRunner(exe, ws.Path))
+                    {
+                        CliRunner.WaitForText(cli, "You:", 20000);
+                        cli.WriteLine("/load alone");
+                        CliRunner.WaitForText(cli, "Session loaded: alone", 15000);
+
+                        cli.WriteLine("/compactfull");
+                        CliRunner.WaitForText(
+                            cli,
+                            "[Compaction: conversation fits in the keep window - nothing to summarize]",
+                            15000);
+                        TestAssert.Equal(0, server.ReceivedBodies.Count,
+                            "no summary request for a lone prompt");
+                    }
+                }
+            });
+
+            TestRunner.Run("cli.compact_keeps_role_order", () =>
+            {
+                const string marker = "PROMPT_MARKER_ROLE_ORDER";
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageCliWorkspace())
+                {
+                    WriteCompactionSession(ws, "roles", marker);
+                    WriteCliIni(ws.Path, server.BaseUrl, contextWindowSize: 0);
+                    string exe = Path.Combine(ws.Path, "SuperSimpleAgentCLI.exe");
+                    using (CliRunner cli = new CliRunner(exe, ws.Path))
+                    {
+                        CliRunner.WaitForText(cli, "You:", 20000);
+                        cli.WriteLine("/load roles");
+                        CliRunner.WaitForText(cli, "Session loaded: roles", 15000);
+                        cli.WriteLine("/compactfull");
+                        CliRunner.WaitForText(cli, "[Conversation compacted]", 30000);
+                        cli.WriteLine("continue");
+                        WaitForRequestCount(server, 2, 30000);
+
+                        JObject body = JObject.Parse(server.ReceivedBodies[1]);
+                        JArray messages = (JArray)body["messages"];
+                        for (int i = 1; i < messages.Count; i++)
+                        {
+                            string previous = (string)messages[i - 1]["role"];
+                            string current = (string)messages[i]["role"];
+                            TestAssert.True(
+                                !(previous == "user" && current == "user"),
+                                "no two user turns in a row (index " + i + ")");
+                        }
+                    }
+                }
+            });
+
             TestRunner.Run("cli.token_calibration_usage", () =>
             {
                 using (FakeOpenAiServer server = new FakeOpenAiServer())
@@ -5226,6 +5704,129 @@ namespace SuperSimpleAgentCLI.Tests
             throw new TestFailureException(
                 "Timeout (" + timeoutMs + " ms) waiting for " + count + " occurrences of \"" + needle + "\"\n" +
                 "Stdout so far:\n" + cli.Stdout);
+        }
+
+        /// <summary>
+        /// Minimal OpenAI-compatible embeddings endpoint: answers every batch with
+        /// one small vector per input text and counts the requests it received.
+        /// </summary>
+        private sealed class FakeEmbeddingsServer : IDisposable
+        {
+            private readonly HttpListener _listener;
+            private readonly Thread _thread;
+            private volatile bool _running;
+            private int _requestCount;
+
+            public string BaseUrl { get; private set; }
+            public int RequestCount { get { return _requestCount; } }
+
+            public FakeEmbeddingsServer()
+            {
+                string url;
+                _listener = TestHttpListener.StartLoopback(out url);
+                BaseUrl = url;
+                _running = true;
+                _thread = new Thread(ListenLoop) { IsBackground = true };
+                _thread.Start();
+            }
+
+            private void ListenLoop()
+            {
+                while (_running)
+                {
+                    HttpListenerContext context;
+                    try { context = _listener.GetContext(); }
+                    catch { return; }
+
+                    int count = 1;
+                    try
+                    {
+                        string body;
+                        using (StreamReader reader = new StreamReader(
+                            context.Request.InputStream, Encoding.UTF8))
+                            body = reader.ReadToEnd();
+                        JObject payload = JObject.Parse(body);
+                        JArray input = payload["input"] as JArray;
+                        if (input != null)
+                            count = input.Count;
+                    }
+                    catch { }
+
+                    Interlocked.Increment(ref _requestCount);
+                    JArray data = new JArray();
+                    for (int i = 0; i < count; i++)
+                    {
+                        data.Add(new JObject
+                        {
+                            ["index"] = i,
+                            ["embedding"] = new JArray(1.0f, 0.0f)
+                        });
+                    }
+                    byte[] bytes = Encoding.UTF8.GetBytes(
+                        new JObject { ["data"] = data }.ToString(Newtonsoft.Json.Formatting.None));
+                    context.Response.ContentType = "application/json";
+                    context.Response.ContentLength64 = bytes.Length;
+                    context.Response.OutputStream.Write(bytes, 0, bytes.Length);
+                    context.Response.Close();
+                }
+            }
+
+            public void Dispose()
+            {
+                _running = false;
+                try { _listener.Stop(); } catch { }
+                if (_thread != null && _thread.IsAlive)
+                    _thread.Join(2000);
+            }
+        }
+
+        /// <summary>
+        /// Session shaped like a long agent turn: history, a marked latest prompt,
+        /// then an assistant tool call and a large tool result. The tool run is big
+        /// enough that a tail-only compaction boundary falls past the prompt.
+        /// </summary>
+        static void EnableHistoryRag(string dir, string embeddingsBaseUrl)
+        {
+            File.AppendAllText(Path.Combine(dir, "LLMSettings.ini"),
+                "\r\n[System]\r\nhistoryragenabled=1\r\n"
+                + "embeddingsendpoint=" + embeddingsBaseUrl + "\r\n"
+                + "embeddingsapikey=test-key\r\n"
+                + "embeddingsmodel=test-model\r\n");
+        }
+
+        static void WriteCompactionSession(TempWorkspace ws, string name, string marker)
+        {
+            StringBuilder history = new StringBuilder();
+            for (int i = 0; i < 4000; i++)
+                history.Append("history-line-").Append(i).Append(' ');
+            StringBuilder toolText = new StringBuilder();
+            for (int i = 0; i < 1800; i++)
+                toolText.Append("tool-output-abcdefgh ");
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append("{\"Version\":1,\"SavedAtUtc\":\"2026-01-01T00:00:00Z\",\"Messages\":[");
+            sb.Append("{\"Role\":\"user\",\"Content\":\"" + history + "\",\"ToolCalls\":[]},");
+            sb.Append("{\"Role\":\"assistant\",\"Content\":\"understood\",\"ToolCalls\":[]},");
+            sb.Append("{\"Role\":\"user\",\"Content\":\"second question\",\"ToolCalls\":[]},");
+            sb.Append("{\"Role\":\"assistant\",\"Content\":\"second answer\",\"ToolCalls\":[]},");
+            sb.Append("{\"Role\":\"user\",\"Content\":\"" + marker + " please continue\",\"ToolCalls\":[]},");
+            sb.Append("{\"Role\":\"assistant\",\"Content\":\"calling tool\",\"ToolCalls\":[{\"Id\":\"call_1\",\"Name\":\"noop\",\"Arguments\":\"{}\"}]},");
+            sb.Append("{\"Role\":\"tool\",\"Content\":\"" + toolText + "\",\"ToolCallId\":\"call_1\",\"ToolCalls\":[]}");
+            sb.Append("]}");
+
+            string sessionsDir = Path.Combine(ws.Path, "sessions");
+            Directory.CreateDirectory(sessionsDir);
+            File.WriteAllText(Path.Combine(sessionsDir, name + ".json"), sb.ToString(), Encoding.UTF8);
+        }
+
+        static void WaitForRequestCount(FakeOpenAiServer server, int count, int timeoutMs)
+        {
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            while (server.ReceivedBodies.Count < count && DateTime.UtcNow < deadline)
+                Thread.Sleep(50);
+            if (server.ReceivedBodies.Count < count)
+                throw new TestFailureException(
+                    "expected " + count + " LLM requests, got " + server.ReceivedBodies.Count);
         }
 
         static void WriteCliIni(string dir, string llmServer, int contextWindowSize = 0, string tools = "",

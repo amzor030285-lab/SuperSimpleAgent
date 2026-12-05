@@ -14,35 +14,55 @@ namespace SuperSimpleAgentCLI.RAG
     /// </summary>
     public static class AutoRagContext
     {
-        public static AutoRagResult TryRetrieve(ConfigHandler config, string query, string baseUserPrompt)
+        /// <summary>
+        /// Automatic semantic retrieval for new chats / every turn. excludeSession
+        /// is the chat that is currently open; it is never treated as history.
+        /// </summary>
+        public static AutoRagResult TryRetrieve(
+            ConfigHandler config, string query, string baseUserPrompt, string excludeSession)
         {
             AutoRagResult result = new AutoRagResult
             {
                 MergedPrompt = baseUserPrompt
             };
 
-            if (!config.GetConfigBool("ragEnabled", false))
+            bool fileRag = config.GetConfigBool("ragEnabled", false);
+            bool historyRag = config.GetConfigBool("historyragenabled", false);
+            if (!fileRag && !historyRag)
                 return result;
             if (string.IsNullOrWhiteSpace(query))
                 return result;
 
-            DocumentIndex index = DocumentIndex.GetCurrent(config);
-            if (!index.HasIndex)
-                return result;
+            string merged = baseUserPrompt;
+            List<string> sources = new List<string>();
 
-            IndexedHitSet hits = SemanticHitFormatter.Search(
-                index, config, query, config.GetConfigInt("ragMaxResults", 5));
-            if (hits == null || string.IsNullOrWhiteSpace(hits.FormattedText))
-                return result;
+            if (fileRag)
+            {
+                DocumentIndex index = DocumentIndex.GetCurrent(config);
+                if (index.HasIndex)
+                {
+                    IndexedHitSet hits = SemanticHitFormatter.Search(
+                        index, config, query, config.GetConfigInt("ragMaxResults", 5));
+                    if (hits != null && !string.IsNullOrWhiteSpace(hits.FormattedText))
+                    {
+                        merged = MergeIntoPrompt(merged, "---Retrieved Context---\n"
+                            + hits.FormattedText + "\n---End Retrieved Context---");
+                        sources.AddRange(hits.FilePaths);
+                    }
+                }
+            }
 
-            string block = "---Retrieved Context---\n"
-                + hits.FormattedText
-                + "\n---End Retrieved Context---";
+            string pastChats = ChatHistoryRag.TryRetrieve(config, query, excludeSession);
+            if (!string.IsNullOrEmpty(pastChats))
+            {
+                merged = MergeIntoPrompt(merged, pastChats);
+                sources.Add("past chats");
+            }
 
-            result.MergedPrompt = MergeIntoPrompt(baseUserPrompt, block);
-            result.UserStatusLine = hits.FilePaths.Count == 0
+            result.MergedPrompt = merged;
+            result.UserStatusLine = sources.Count == 0
                 ? null
-                : "[reading " + string.Join(", ", hits.FilePaths) + "]";
+                : "[reading " + string.Join(", ", sources) + "]";
             return result;
         }
 

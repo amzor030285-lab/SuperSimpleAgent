@@ -1041,6 +1041,9 @@ namespace SuperSimpleAgentGUI
                     "customfontfamily=" + CustomFontFamily,
                     "fontsize=" + ChatFontSize,
                     "markdownparsing=" + (MarkdownParsing ? "1" : "0"),
+                    // historysidebar has no UI control yet; carry the current INI
+                    // value through so saving Options does not silently reset it.
+                    "historysidebar=" + App.Config.GetConfigInt("historysidebar", 1),
                     "thinkingdisplay=" + (ThinkingDisplayModeText ?? "Collapsed").ToLowerInvariant(),
                     "toolcalldisplay=" + (ToolCallDisplayModeText ?? "Collapsed").ToLowerInvariant(),
                     "tooloutputdisplay=" + (ToolOutputDisplayModeText ?? "Shown").ToLowerInvariant(),
@@ -1048,6 +1051,11 @@ namespace SuperSimpleAgentGUI
                 new KeyValuePair<string, List<string>>("RAG", new List<string>
                 {
                     "ragenabled=" + (RagEnabled ? "1" : "0"),
+                    // The past-chat RAG keys have no UI control yet; carry them
+                    // through so saving Options does not silently disable it.
+                    "historyragenabled=" + App.Config.GetConfigInt("historyragenabled", 0),
+                    "historyragcount=" + App.Config.GetConfigInt("historyragcount", 3),
+                    "historyragminscore=" + App.Config.GetConfigValue("historyragminscore", "0.35"),
                     "ragallowedextensions=" + RagExtensionList.FormatForStorage(RagAllowedExtensions),
                     "indexchunkoverlap=" + IndexChunkOverlap,
                     "indexchunklines=" + IndexChunkLines,

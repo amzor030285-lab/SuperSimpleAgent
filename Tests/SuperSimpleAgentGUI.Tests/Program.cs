@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Text;
 using System.Threading;
 
@@ -347,6 +348,14 @@ namespace SuperSimpleAgentGUI.Tests
                     msg + ToolApproval.ApprovalPrompt, out tool, out arguments), "parse");
                 TestAssert.Equal("shell", tool, "tool");
                 TestAssert.Contains(arguments, "echo hi", "args");
+
+                string withConfidence = ToolApproval.FormatApprovalMessage(
+                    "shell", "echo hi", "0.30") + ToolApproval.ApprovalPrompt;
+                string confidence;
+                TestAssert.True(ToolApproval.TryParseApprovalPrompt(
+                    withConfidence, out tool, out arguments, out confidence), "parse with confidence");
+                TestAssert.Equal("0.30", confidence, "confidence carried to the GUI dialog");
+                TestAssert.Contains(arguments, "echo hi", "args after confidence line");
             });
 
             TestRunner.Run("ColorHelper.palettes_cover_configured_colors", () =>
@@ -478,6 +487,31 @@ namespace SuperSimpleAgentGUI.Tests
                 }
             });
 
+            TestRunner.Run("theme_xp_roundtrip", () =>
+            {
+                var settings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                settings["theme"] = "xp";
+                TestAssert.Equal("xp", ColorHelper.GetThemeName(settings), "xp theme from ini");
+                TestAssert.Equal("Windows XP", ColorHelper.GetThemeDisplayName("xp"),
+                    "xp theme display name");
+                TestAssert.True(!ColorHelper.IsDarkTheme("xp"), "xp is a light-family theme");
+                TestAssert.True(ColorHelper.GetPalette("xp") != null, "xp palette exists");
+
+                var file = Path.Combine(Path.GetTempPath(),
+                    "colors-xp-" + Guid.NewGuid().ToString("N") + ".ini");
+                File.WriteAllText(file, "theme=xp\r\n");
+                try
+                {
+                    TestAssert.Equal("xp", ColorHelper.GetTheme(file), "xp theme from file on disk");
+                    TestAssert.Equal("xp", ColorHelper.GetThemeName(IniFileHandler.LoadIni(file)),
+                        "xp theme via ini loader");
+                }
+                finally
+                {
+                    File.Delete(file);
+                }
+            });
+
 
             TestRunner.Run("ModelsClient.list_models", () =>
             {
@@ -533,6 +567,110 @@ namespace SuperSimpleAgentGUI.Tests
                         gui.WaitUntilIdle(20000);
                         TestAssert.Equal("Send", gui.SendButtonName(), "button back to Send after stop");
                         TestAssert.True(gui.FindCliProcess() != null, "CLI still running after stop");
+                    }
+                }
+            });
+
+            TestRunner.Run("gui.approval_dialog_shows_call", () =>
+            {
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageGuiWorkspace())
+                {
+                    server.StreamDelayMs = 5;
+                    server.ToolCallRoundsRemaining = 1;
+                    server.ToolCallName = "run_shell_command";
+                    server.ToolCallArguments = "{\"command\":\"echo approval-probe\"}";
+                    WriteGuiIni(ws.Path, server.BaseUrl);
+                    PackageShellToolsForApproval(ws);
+
+                    using (GuiDriver gui = new GuiDriver(ws.Path))
+                    {
+                        gui.WaitUntilReady(30000);
+                        gui.StartTurn("run the approval probe", 30000);
+
+                        TestAssert.True(
+                            GuiDriver.FindWindowByTitle("Tool Call", 10000) != null,
+                            "tool call dialog opened");
+                        List<string> names = gui.ElementNamesInWindow("Tool Call", 10000);
+                        TestAssert.True(names.Exists(delegate(string name)
+                            {
+                                return name.IndexOf("run_shell_command", StringComparison.Ordinal) >= 0;
+                            }), "tool name visible in the dialog");
+                        TestAssert.True(names.Exists(delegate(string name)
+                            {
+                                return name.IndexOf("approval-probe", StringComparison.Ordinal) >= 0;
+                            }), "full arguments visible in the dialog");
+
+                        gui.ClickButtonInWindow("Tool Call", "approvalYesButton", 10000);
+                        gui.WaitUntilIdle(30000);
+                    }
+                }
+            });
+
+            TestRunner.Run("gui.approval_dialog_no_denies", () =>
+            {
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageGuiWorkspace())
+                {
+                    server.StreamDelayMs = 5;
+                    server.ToolCallRoundsRemaining = 1;
+                    server.ToolCallName = "run_shell_command";
+                    server.ToolCallArguments = "{\"command\":\"echo should-not-run\"}";
+                    WriteGuiIni(ws.Path, server.BaseUrl);
+                    PackageShellToolsForApproval(ws);
+
+                    using (GuiDriver gui = new GuiDriver(ws.Path))
+                    {
+                        gui.WaitUntilReady(30000);
+                        gui.StartTurn("run the denied probe", 30000);
+                        gui.ClickButtonInWindow("Tool Call", "approvalNoButton", 10000);
+                        gui.WaitUntilIdle(30000);
+
+                        TestAssert.Contains(gui.GetAllText(), "cancelled by the user",
+                            "the denied tool was not executed");
+                        TestAssert.True(
+                            GuiDriver.FindWindowByTitle("Tool Call", 2000) == null,
+                            "dialog closed after the answer");
+                    }
+                }
+            });
+
+            TestRunner.Run("gui.approval_dialog_confidence_shown", () =>
+            {
+                using (FakeJevServer jev = new FakeJevServer())
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageGuiWorkspace())
+                {
+                    server.StreamDelayMs = 5;
+                    server.ToolCallRoundsRemaining = 1;
+                    server.ToolCallName = "run_shell_command";
+                    server.ToolCallArguments = "{\"command\":\"echo confidence-probe\"}";
+                    WriteGuiIni(ws.Path, server.BaseUrl);
+                    PackageShellToolsForApproval(ws);
+                    // The System One gate is called through curl.exe, not HttpWebRequest.
+                    string curl = Path.GetFullPath(Path.Combine(
+                        AppDomain.CurrentDomain.BaseDirectory, "..", "..", "deps", "curl.exe"));
+                    TestAssert.True(File.Exists(curl), "bundled curl.exe for the gate: " + curl);
+                    File.Copy(curl, Path.Combine(ws.Path, "curl.exe"), true);
+                    File.AppendAllText(Path.Combine(ws.Path, "LLMSettings.ini"),
+                        "\r\n[System]\r\njevbaseurl=" + jev.BaseUrl + "\r\n"
+                        + "jevmodel=test-model\r\nshowjevconfidence=1\r\n");
+
+                    using (GuiDriver gui = new GuiDriver(ws.Path))
+                    {
+                        gui.WaitUntilReady(30000);
+                        gui.StartTurn("run the confidence probe", 30000);
+                        TestAssert.True(
+                            GuiDriver.FindWindowByTitle("Tool Call", 10000) != null,
+                            "tool call dialog opened");
+                        List<string> names = gui.ElementNamesInWindow("Tool Call", 10000);
+                        TestAssert.True(names.Exists(delegate(string name)
+                            {
+                                return name.IndexOf("Jev confidence: 0.30", StringComparison.Ordinal) >= 0;
+                            }), "gate confidence is visible in the dialog; jevRequests="
+                                + jev.RequestCount + "; names=" + string.Join(" | ", names.ToArray()));
+                        gui.ClickButtonInWindow("Tool Call", "approvalNoButton", 10000);
+                        gui.WaitUntilIdle(30000);
                     }
                 }
             });
@@ -853,6 +991,236 @@ namespace SuperSimpleAgentGUI.Tests
                             TestAssert.True(!text.Contains("Skills:"),
                                 name + ": the skills snapshot is not shown as user text");
                         }
+                    }
+                }
+            });
+
+            TestRunner.Run("gui.history_sidebar_lists_sessions", () =>
+            {
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageGuiWorkspace())
+                {
+                    server.StreamDelayMs = 5;
+                    WriteGuiIni(ws.Path, server.BaseUrl);
+                    string sessionsDir = Path.Combine(ws.Path, "sessions");
+                    Directory.CreateDirectory(sessionsDir);
+                    string[] titles = { "First history chat", "Second history chat" };
+                    for (int i = 0; i < titles.Length; i++)
+                    {
+                        File.WriteAllText(Path.Combine(sessionsDir, "hist" + i + ".json"),
+                            "{\"Version\":1,\"Title\":\"" + titles[i] + "\","
+                            + "\"SavedAtUtc\":\"2026-01-01T00:00:00Z\",\"Messages\":["
+                            + "{\"Role\":\"user\",\"Content\":\"prompt " + i + "\"}]}", Encoding.UTF8);
+                    }
+
+                    using (GuiDriver gui = new GuiDriver(ws.Path))
+                    {
+                        gui.WaitUntilReady(30000);
+                        List<string> items = gui.ListItemNamesInWindow(
+                            "Super Simple Agent", "historyList", 10000);
+                        foreach (string title in titles)
+                        {
+                            TestAssert.True(items.Exists(delegate(string item)
+                                {
+                                    return item.IndexOf(title, StringComparison.Ordinal) >= 0;
+                                }), "sidebar lists " + title + ": " + string.Join(" | ", items.ToArray()));
+                        }
+                    }
+                }
+            });
+
+            TestRunner.Run("gui.history_sidebar_loads_session", () =>
+            {
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageGuiWorkspace())
+                {
+                    server.FixedReply = "Done.";
+                    server.StreamDelayMs = 5;
+                    WriteGuiIni(ws.Path, server.BaseUrl);
+                    string sessionsDir = Path.Combine(ws.Path, "sessions");
+                    Directory.CreateDirectory(sessionsDir);
+                    File.WriteAllText(Path.Combine(sessionsDir, "hist0.json"),
+                        "{\"Version\":1,\"Title\":\"First history chat\","
+                        + "\"SavedAtUtc\":\"2026-01-01T00:00:00Z\",\"Messages\":["
+                        + "{\"Role\":\"user\",\"Content\":\"first chat prompt\"}]}", Encoding.UTF8);
+                    File.WriteAllText(Path.Combine(sessionsDir, "hist1.json"),
+                        "{\"Version\":1,\"Title\":\"Second history chat\","
+                        + "\"SavedAtUtc\":\"2026-01-02T00:00:00Z\",\"Messages\":["
+                        + "{\"Role\":\"user\",\"Content\":\"second chat prompt\"}]}", Encoding.UTF8);
+
+                    using (GuiDriver gui = new GuiDriver(ws.Path))
+                    {
+                        gui.WaitUntilReady(30000);
+                        gui.SelectListItemInWindow("Super Simple Agent", "historyList",
+                            "Second history chat", 10000);
+                        gui.WaitUntilIdle(15000);
+                        TestAssert.Contains(gui.GetAllText(), "second chat prompt",
+                            "picked chat is rendered in the transcript");
+                        TestAssert.True(
+                            GuiDriver.FindWindowByTitle(
+                                "Super Simple Agent — Second history chat", 10000) != null,
+                            "window title follows the picked chat");
+                    }
+                }
+            });
+
+            TestRunner.Run("gui.history_sidebar_guard_while_generating", () =>
+            {
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageGuiWorkspace())
+                {
+                    server.FixedReply = "A very long answer that keeps the turn running.";
+                    server.StreamDelayMs = 20;
+                    server.StreamChunkChars = 8;
+                    server.LongMarkdownReplies = true;
+                    WriteGuiIni(ws.Path, server.BaseUrl);
+                    string sessionsDir = Path.Combine(ws.Path, "sessions");
+                    Directory.CreateDirectory(sessionsDir);
+                    File.WriteAllText(Path.Combine(sessionsDir, "other.json"),
+                        "{\"Version\":1,\"Title\":\"Other chat\","
+                        + "\"SavedAtUtc\":\"2026-01-01T00:00:00Z\",\"Messages\":["
+                        + "{\"Role\":\"user\",\"Content\":\"other chat prompt\"}]}", Encoding.UTF8);
+
+                    using (GuiDriver gui = new GuiDriver(ws.Path))
+                    {
+                        gui.WaitUntilReady(30000);
+                        gui.StartTurn("keep this turn running", 30000);
+                        gui.SelectListItemInWindow("Super Simple Agent", "historyList",
+                            "Other chat", 10000);
+                        string text = gui.GetAllText();
+                        TestAssert.Contains(text, "Stop the current answer before switching chats.",
+                            "the switch is refused with an explanation");
+                        TestAssert.True(text.IndexOf("other chat prompt", StringComparison.Ordinal) < 0,
+                            "the other chat was not loaded mid-turn");
+                        TestAssert.Equal("Stop", gui.SendButtonName(), "the original turn still runs");
+                        gui.WaitUntilIdle(30000);
+                    }
+                }
+            });
+
+            TestRunner.Run("gui.history_sidebar_toggle", () =>
+            {
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageGuiWorkspace())
+                {
+                    server.StreamDelayMs = 5;
+                    WriteGuiIni(ws.Path, server.BaseUrl);
+                    string sessionsDir = Path.Combine(ws.Path, "sessions");
+                    Directory.CreateDirectory(sessionsDir);
+                    File.WriteAllText(Path.Combine(sessionsDir, "one.json"),
+                        "{\"Version\":1,\"Title\":\"Sidebar probe chat\","
+                        + "\"SavedAtUtc\":\"2026-01-01T00:00:00Z\",\"Messages\":["
+                        + "{\"Role\":\"user\",\"Content\":\"probe\"}]}", Encoding.UTF8);
+
+                    using (GuiDriver gui = new GuiDriver(ws.Path))
+                    {
+                        gui.WaitUntilReady(30000);
+                        TestAssert.True(!gui.IsMainElementOffscreen("historyList"),
+                            "sidebar visible on first start");
+                        gui.ClickMainButton("historyButton");
+                        bool hidden = gui.IsMainElementOffscreen("historyList");
+                        TestAssert.True(hidden, "history button collapses the sidebar");
+                        TestAssert.Equal("0",
+                            new ConfigHandler(Path.Combine(ws.Path, "LLMSettings.ini"))
+                                .GetConfigValue("historysidebar"),
+                            "hidden state written to the INI");
+                    }
+
+                    // Restart: the hidden state must survive.
+                    using (GuiDriver gui = new GuiDriver(ws.Path))
+                    {
+                        gui.WaitUntilReady(30000);
+                        TestAssert.True(gui.IsMainElementOffscreen("historyList"),
+                            "sidebar still hidden after a restart");
+                        gui.ClickMainButton("historyButton");
+                        TestAssert.True(!gui.IsMainElementOffscreen("historyList"),
+                            "history button shows it again");
+                    }
+                }
+            });
+
+            TestRunner.Run("gui.history_clear_forgets_session", () =>
+            {
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageGuiWorkspace())
+                {
+                    server.StreamDelayMs = 5;
+                    WriteGuiIni(ws.Path, server.BaseUrl);
+                    string sessionsDir = Path.Combine(ws.Path, "sessions");
+                    Directory.CreateDirectory(sessionsDir);
+                    File.WriteAllText(Path.Combine(sessionsDir, "keepme.json"),
+                        "{\"Version\":1,\"Title\":\"Keep me chat\","
+                        + "\"SavedAtUtc\":\"2026-01-01T00:00:00Z\",\"Messages\":["
+                        + "{\"Role\":\"user\",\"Content\":\"keep me marker\"},"
+                        + "{\"Role\":\"assistant\",\"Content\":\"kept answer\"}]}", Encoding.UTF8);
+                    File.WriteAllText(Path.Combine(sessionsDir, "otherchat.json"),
+                        "{\"Version\":1,\"Title\":\"Other chat\","
+                        + "\"SavedAtUtc\":\"2026-01-02T00:00:00Z\",\"Messages\":["
+                        + "{\"Role\":\"user\",\"Content\":\"other marker\"},"
+                        + "{\"Role\":\"assistant\",\"Content\":\"other answer\"}]}", Encoding.UTF8);
+
+                    using (GuiDriver gui = new GuiDriver(ws.Path))
+                    {
+                        gui.WaitUntilReady(30000);
+                        gui.SelectListItemInWindow("Super Simple Agent", "historyList",
+                            "Keep me chat", 10000);
+                        gui.WaitUntilIdle(15000);
+                        TestAssert.True(
+                            GuiDriver.FindWindowByTitle(
+                                "Super Simple Agent — Keep me chat", 10000) != null,
+                            "window title follows the sidebar chat");
+
+                        gui.ClickMainButton("clearButton");
+                        TestAssert.True(GuiDriver.FindWindowByTitle("Super Simple Agent", 15000) != null,
+                            "Clear forgets the loaded session instead of keeping its name");
+
+                        // If Clear had kept the name, this switch would first send
+                        // "/save keepme" and overwrite the saved chat with the
+                        // cleared conversation.
+                        gui.SelectListItemInWindow("Super Simple Agent", "historyList",
+                            "Other chat", 10000);
+                        gui.WaitUntilIdle(15000);
+                        string keepme = File.ReadAllText(Path.Combine(sessionsDir, "keepme.json"));
+                        TestAssert.Contains(keepme, "keep me marker",
+                            "Clear did not let the next switch overwrite the old chat");
+                    }
+                }
+            });
+
+            TestRunner.Run("gui.session_dialog_shows_title", () =>
+            {
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageGuiWorkspace())
+                {
+                    server.FixedReply = "Done.";
+                    server.StreamDelayMs = 5;
+                    WriteGuiIni(ws.Path, server.BaseUrl);
+                    string sessionsDir = Path.Combine(ws.Path, "sessions");
+                    Directory.CreateDirectory(sessionsDir);
+                    File.WriteAllText(Path.Combine(sessionsDir, "titled.json"),
+                        "{\"Version\":1,\"Title\":\"A readable chat title\","
+                        + "\"SavedAtUtc\":\"2026-01-01T00:00:00Z\",\"Messages\":["
+                        + "{\"Role\":\"user\",\"Content\":\"hello\"},"
+                        + "{\"Role\":\"assistant\",\"Content\":\"Done.\"}]}", Encoding.UTF8);
+
+                    using (GuiDriver gui = new GuiDriver(ws.Path))
+                    {
+                        gui.WaitUntilReady(30000);
+                        gui.ClickMainButton("loadButton");
+                        List<string> items = gui.ListItemNamesInWindow(
+                            "Load Session", "sessionListBox", 10000);
+                        TestAssert.True(items.Exists(delegate(string item)
+                            {
+                                return item.IndexOf("A readable chat title", StringComparison.Ordinal) >= 0;
+                            }), "session list shows the chat title");
+
+                        gui.SelectListItemInWindow("Load Session", "sessionListBox", "titled", 10000);
+                        gui.ClickButtonInWindow("Load Session", "dialogOkButton", 10000);
+                        gui.WaitUntilIdle(15000);
+                        TestAssert.True(
+                            GuiDriver.FindWindowByTitle(
+                                "Super Simple Agent — A readable chat title", 10000) != null,
+                            "window title follows the chat title");
                     }
                 }
             });
@@ -1287,7 +1655,9 @@ namespace SuperSimpleAgentGUI.Tests
 
                 // And the running window agrees: the tool page shows the other
                 // memory options but not the directory, and a package whose only
-                // option is hidden no longer gets a category at all.
+                // option is hidden no longer gets a category at all. The skill
+                // tool still gets a page now: it has a visible selfImprovement
+                // option, but the hidden skillsDirectory must not be on it.
                 using (FakeOpenAiServer server = new FakeOpenAiServer())
                 using (TempWorkspace ws = PackageGuiWorkspace())
                 {
@@ -1298,6 +1668,13 @@ namespace SuperSimpleAgentGUI.Tests
                         Path.Combine(packageTools, "MemoryTools.json"), true);
                     File.Copy(Path.Combine(toolsDir, "SkillTools", "SkillTools.json"),
                         Path.Combine(packageTools, "SkillTools.json"), true);
+                    // A synthetic package whose only option is hidden: it must
+                    // get no category at all.
+                    File.WriteAllText(Path.Combine(packageTools, "HiddenOnlyTools.json"),
+                        "{\"name\":\"Hidden Only Tools\",\"executable\":\"HiddenOnlyTools.exe\"," +
+                        "\"options\":[{\"name\":\"hiddenOption\",\"label\":\"Hidden Option\"," +
+                        "\"type\":\"string\",\"default\":\"\",\"hidden\":true}]," +
+                        "\"tools\":[{\"name\":\"noop\",\"description\":\"No-op.\",\"parameters\":[]}]}");
 
                     using (GuiDriver gui = new GuiDriver(ws.Path))
                     {
@@ -1308,8 +1685,10 @@ namespace SuperSimpleAgentGUI.Tests
                         List<string> categories = gui.ListItemNamesInWindow("Options", "CategoryListBox", 10000);
                         TestAssert.True(CategoryExists(categories, "Memory Tools"),
                             "the memory tool still has its own page");
-                        TestAssert.True(!CategoryExists(categories, "Skill Tools"),
-                            "the skill tool has no page left: its only option is hidden");
+                        TestAssert.True(CategoryExists(categories, "Skill Tools"),
+                            "the skill tool still has its own page: it has a visible selfImprovement option");
+                        TestAssert.True(!CategoryExists(categories, "Hidden Only Tools"),
+                            "a package whose only option is hidden gets no page at all");
 
                         gui.SelectListItemInWindow("Options", "CategoryListBox", "Memory Tools", 10000);
                         List<string> names = gui.ElementNamesInWindow("Options", 10000);
@@ -1319,6 +1698,13 @@ namespace SuperSimpleAgentGUI.Tests
                             "the memories directory field is not on the tool page");
                         TestAssert.True(NameExists(names, "Max Memory Content Length"),
                             "the other memory options are still on the tool page");
+
+                        gui.SelectListItemInWindow("Options", "CategoryListBox", "Skill Tools", 10000);
+                        names = gui.ElementNamesInWindow("Options", 10000);
+                        TestAssert.True(!NameExists(names, "Skills Directory override (blank"),
+                            "the skills directory field is not on the tool page");
+                        TestAssert.True(NameExists(names, "Self-improvement"),
+                            "the visible self-improvement option is on the tool page");
 
                         gui.ClickButtonInWindow("Options", "optionsCancelButton", 10000);
                         gui.WaitForDialogClosed("Options", 10000);
@@ -1608,6 +1994,84 @@ namespace SuperSimpleAgentGUI.Tests
                     File.Copy(src, Path.Combine(ws.Path, f), true);
             }
             return ws;
+        }
+
+        /// <summary>Minimal System One decision endpoint: always answers CONFIRM 0.30.</summary>
+        private sealed class FakeJevServer : IDisposable
+        {
+            private readonly System.Net.HttpListener _listener;
+            private readonly Thread _thread;
+            private volatile bool _running;
+            private int _requestCount;
+
+            public string BaseUrl { get; private set; }
+            public int RequestCount { get { return _requestCount; } }
+
+            public FakeJevServer()
+            {
+                string url;
+                _listener = TestHttpListener.StartLoopback(out url);
+                BaseUrl = url;
+                _running = true;
+                _thread = new Thread(ListenLoop) { IsBackground = true };
+                _thread.Start();
+            }
+
+            private void ListenLoop()
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(
+                    "{\"answers\":{\"gate\":{\"choice\":\"confirm\",\"confidence\":0.30}}}");
+                while (_running)
+                {
+                    System.Net.HttpListenerContext context;
+                    try { context = _listener.GetContext(); }
+                    catch { return; }
+                    Interlocked.Increment(ref _requestCount);
+                    try
+                    {
+                        using (var reader = new StreamReader(context.Request.InputStream, Encoding.UTF8))
+                            reader.ReadToEnd();
+                        context.Response.ContentType = "application/json";
+                        context.Response.ContentLength64 = bytes.Length;
+                        context.Response.OutputStream.Write(bytes, 0, bytes.Length);
+                        context.Response.Close();
+                    }
+                    catch { }
+                }
+            }
+
+            public void Dispose()
+            {
+                _running = false;
+                try { _listener.Stop(); } catch { }
+                if (_thread != null && _thread.IsAlive)
+                    _thread.Join(2000);
+            }
+        }
+
+        /// <summary>
+        /// Approval prompts only exist for enabled tools, so give the GUI a real
+        /// ShellTools package and enable run_shell_command in its INI.
+        /// </summary>
+        static void PackageShellToolsForApproval(TempWorkspace ws)
+        {
+            string srcDir = Path.GetFullPath(Path.Combine(
+                AppDomain.CurrentDomain.BaseDirectory, "..", "..", "Tools", "ShellTools", "bin", "Release"));
+            string exe = Path.Combine(srcDir, "ShellTools.exe");
+            if (!File.Exists(exe))
+                throw new TestFailureException("ShellTools.exe not built: " + exe);
+
+            string destDir = Path.Combine(ws.Path, "tools");
+            Directory.CreateDirectory(destDir);
+            string[] files = { "ShellTools.exe", "ShellTools.json", "Newtonsoft.Json.dll", "Ude.dll" };
+            foreach (string file in files)
+            {
+                string src = Path.Combine(srcDir, file);
+                if (File.Exists(src))
+                    File.Copy(src, Path.Combine(destDir, file), true);
+            }
+            File.AppendAllText(Path.Combine(ws.Path, "LLMSettings.ini"),
+                "\r\n[Tools]\r\ntools=run_shell_command\r\n");
         }
 
         static void WriteGuiIni(string dir, string llmServer)

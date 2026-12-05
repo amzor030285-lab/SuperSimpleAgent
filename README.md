@@ -14,16 +14,16 @@ This fork maintains its own version series (starting at 1.0.0), independent of u
 
 ## Features
 
--   **Customizable GUI** - The GUI's colors and fonts can be customized, with light/dark themes and several built-in palettes.
+-   **Customizable GUI** - The GUI's colors and fonts can be customized, with light/dark themes and several built-in palettes, including `xp` — a Windows Luna-like palette (`#ECE9D8` window, `#003C74` accents) for nostalgia on Windows 7 and later. On actual Windows XP the `system` theme already gives the native Luna look.
 -   **GUI/CLI Modes** - The software can be used either via its REPL CLI or a GUI wrapper.
 -   **Image Support** - Images can be passed to supported models via both the CLI and GUI.
 -   **Markdown Rendering** - The GUI renders Markdown, including copyable code blocks.
 -   **OpenAI-Compatible Endpoint Support** - In addition to OpenAI, any service/server offering the OpenAI v1 chat endpoint can be used, including [llama.cpp](https://github.com/ggerganov/llama.cpp) and [LM Studio](https://lmstudio.ai/).
--   **Retrieval Augmented Generation (RAG)** - Retrieve information from documents via a local knowledge folder (see [RAG](#configuration)).
+-   **Retrieval Augmented Generation (RAG)** - Retrieve information from documents via a local knowledge folder (see [RAG](#configuration)). While indexing, the GUI distinguishes scanning files from embedding chunks (`Embedding... N/M`) and reports progress one batch at a time.
 -   **Script-Friendly** - Output without tool calls, tool outputs, and reasoning can be piped out of the CLI using the `-o` or `--output-only` flag.
 -   **Streaming Responses** - Responses are streamed from the LLM server in real-time.
--   **Context Compaction** - Long chats are managed automatically before the context window fills: old tool output is dropped first, then the old part of the conversation is summarized into a recap (the newest ~8k tokens are kept verbatim) before anything is destroyed, with bounded truncation only as a last resort. `/compact` and `/compactfull` run the same passes on demand.
--   **Session Management** - Sessions can be saved, loaded, renamed and deleted (`/save`, `/load`, `/sessions`, `/rename`, `/delete`). The current chat is mirrored to a `lastsession` file after every turn and restored automatically on the next launch.
+-   **Context Compaction** - Long chats are managed automatically before the context window fills: old tool output is dropped first, then the old part of the conversation is summarized into a recap (the newest ~8k tokens are kept verbatim) before anything is destroyed, with bounded truncation only as a last resort. Your latest message is never summarized or clipped — even after a long tool run, the model receives exactly what you typed. `/compact` and `/compactfull` run the same passes on demand.
+-   **Session Management** - Sessions can be saved, loaded, renamed and deleted (`/save`, `/load`, `/sessions`, `/rename`, `/delete`). The current chat is mirrored to a `lastsession` file after every turn and restored automatically on the next launch. Each chat gets a human-readable title from the first message you typed (whitespace collapsed, 60 characters plus an ellipsis, cut at a word boundary); it names `/save` without an argument, appears in the session lists and in the window title, and is stored in the session file. Old files without a title still load and get their title from their first message. The GUI's left sidebar lists saved chats grouped by Today / Yesterday / Older; clicking one loads it, and switching during a running answer is refused.
 -   **Scheduled Tasks** - The GUI runs prompts on a schedule (`at <time|offset>`, `every <interval>`, or a 5-field cron expression / `@hourly`-style alias). Each task runs as a separate headless CLI pass into its own session file, independent of the live chat, and keeps a per-task run history with the last output.
 -   **Tool Approval** - Tool calls can be gated: `config` (default, prompts for the tools listed in `toolsrequiringapproval`), `ask` (prompts for every tool call), `auto` (never prompts; with a Jev gate configured, a call it declines is first handed back to the model for up to `jevretrylimit` rewrites, then to you), or `plan` (read-only). Set via `--approval` (CLI), `/approval` or `/plan on|off` (REPL), or the toggle button in the GUI, which cycles `ask` -> `auto` -> `config` -> `plan`. The GUI writes the mode into `LLMSettings.ini` (`approvalmode`), so it survives a restart, and the button follows the CLI when the mode is changed from the CLI prompt.
 -   **Plan Mode** - A read-only phase for planning work. The model may read files, search the web, inspect windows and query memory or skills; the only thing it may write is `plans\plan.md` next to the executable, where it puts the plan for you to read and approve. Anything that could change state - shell commands, scripts, downloads, edits, deletes, window clicks and keystrokes - is refused before the tool starts, so a plan cannot quietly become an edit. Turning plan mode off returns the button to `ask`.
@@ -82,6 +82,7 @@ On first use, if `LLMSettings.ini` does not exist, the GUI setup wizard creates 
 -   `customfontfamily`: Font used for all non-code block text in the GUI
 -   `fontsize`: Font size for chat and input text
 -   `markdownparsing`: Enables/disables Markdown rendering in the GUI (`1` or `0`)
+-   `historysidebar`: Shows the saved-chat sidebar on the left (`1`, default) or hides it (`0`); the clock button in the toolbar toggles it and writes this key
 -   `thinkingdisplay`: Model reasoning appearance (`shown`, `collapsed`, or `hidden`; default `collapsed`)
 -   `toolcalldisplay`: Model tool call appearance (`shown`, `collapsed`, or `hidden`; default `collapsed`)
 -   `tooloutputdisplay`: Tool result appearance (`shown`, `collapsed`, or `hidden`; default `shown`)
@@ -89,6 +90,9 @@ On first use, if `LLMSettings.ini` does not exist, the GUI setup wizard creates 
 **RAG**
 
 -   `ragenabled`: Enables RAG (`1` or `0`, default off)
+-   `historyragenabled`: Enables RAG over saved chats (`1` or `0`, default off). Past sessions are indexed into a separate index and their relevant excerpts are injected as hidden context for the next prompt; the chat that is currently open (the `lastsession` mirror and whatever name it was last saved or loaded under) is never retrieved
+-   `historyragcount`: How many past-chat excerpts to inject per prompt (default `3`)
+-   `historyragminscore`: Minimum cosine score for a past-chat excerpt (default `0.35`)
 -   `ragallowedextensions`: Comma-separated file extensions to index (blank = built-in defaults)
 -   `indexchunkoverlap`: Chunk overlap in lines (default `10`)
 -   `indexchunklines`: Chunk size in lines (default `60`)
@@ -108,7 +112,7 @@ On first use, if `LLMSettings.ini` does not exist, the GUI setup wizard creates 
 -   `model`: Model name to use for text generation (if supported by the endpoint)
 -   `sysprompt`: System prompt for the LLM
 -   `contextWindowSize`: If known, can be set here to enable automatic context management when context fills
--   `approvalmode`: Tool approval mode (`ask`, `auto`, `config`, or `plan`; default `config`). The GUI button in the bottom-left corner writes this key when you click it, so the mode survives a restart and a `/reload` (saving `Options`, applying a preset, building the index) picks it up instead of falling back to the default
+-   `approvalmode`: Tool approval mode (`ask`, `auto`, `config`, or `plan`; default `config`). The GUI button in the bottom-left corner writes this key when you click it, so the mode survives a restart and a `/reload` (saving `Options`, applying a preset, building the index) picks it up instead of falling back to the default. When a call needs confirmation, the GUI opens a `Tool Call` window with the tool name, its confidence (when a Jev gate reported one and `showjevconfidence` is on) and the full arguments in a scrollable monospace field; the initial focus is on **No**, and Enter/Space/Esc all deny — approving takes an explicit click on **Yes**
 -   `streamstalltimeout`: Seconds a stream may stay silent before it is abandoned (default `120`)
 -   `requesttimeout`: Seconds before the whole request is abandoned (default `300`)
 -   `repetitionguard`: Stop a generation that has degenerated into repeating the same block of text (default `0`, off). How prone a model is to loop is a property of the model, so this is off by default and enabled per model in `Options` -> `System`, next to `Context Window Size`
@@ -197,7 +201,7 @@ SuperSimpleAgent includes the following 7 tool packages:
         -   `delete_file`: Deletes a file from the file system
         -   `edit_file`: Replaces exact text in an existing file via one or more old\_string/new\_string edits
         -   `extract_file`: Extracts an archive to a destination directory
-        -   `grep_search`: Recursively searches files for a regex pattern
+        -   `grep_search`: Recursively searches files for a regex pattern and reports every hit as `path:line: text`
         -   `list_directory`: Lists all files and subdirectories in a given directory
         -   `move_file`: Moves a file from one location to another
         -   `read_file`: Reads the contents of a local file (bounded excerpt of a configurable size)
@@ -250,8 +254,9 @@ SuperSimpleAgent includes the following 7 tool packages:
         -   `view_skill`: Loads a skill's full `SKILL.md`, absolute path to the skill folder, and relative paths for linked files (optional `relative_path` loads one relative file)
     -   Configuration Options
         -   `skillsDirectory`: Directory to scan recursively for skill folders (folders containing 'SKILL.md'). Empty (the default) means `<workspace>\.ssa\skills` when a workspace owns the state, otherwise the `skills` folder next to `SkillTools.exe`. It is not shown on this page any more: edit it under `Options` -> `Workspace`, where the effective folder is displayed
+        -   `selfImprovement`: Tells the agent to save a non-trivial procedure that worked as a skill before its final reply, and to fix a skill that was missing a step (default: `1`). `0` disables the rule
     -   Context Injector
-        -   `get_skills_context`: Injects the skills directory path, skill names and descriptions, and instructions to load matching skills via `view_skill`, run scripts as shell commands under the skill root, and author skills with `create_skill` / `edit_skill` / `edit_skill_file` / `remove_skill`.
+        -   `get_skills_context`: Injects the skills directory path, skill names and descriptions, and instructions to load matching skills via `view_skill`, run scripts as shell commands under the skill root, and author skills with `create_skill` / `edit_skill` / `edit_skill_file` / `remove_skill`. With `selfImprovement` on, it also injects the rule to keep a procedure that worked as a skill.
 -   Web Tools
     -   Tools
         -   `download_file`: Downloads a file using cURL

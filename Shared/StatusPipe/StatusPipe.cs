@@ -10,6 +10,7 @@ using System.Globalization;
 ///   STATUS running_tool=
 ///   STATUS indexing=start total=42
 ///   STATUS indexing=progress current=7 total=42 file=notes.md
+///   STATUS indexing=embedding current=32 total=100
 ///   STATUS indexing=done files=5
 ///   STATUS indexing=cleared
 ///   STATUS indexing=error message=...

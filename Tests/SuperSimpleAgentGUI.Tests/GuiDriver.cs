@@ -419,6 +419,20 @@ namespace SuperSimpleAgentGUI.Tests
             invoke.Invoke();
         }
 
+        /// <summary>
+        /// True when a main-window element is not currently visible. Collapsed WPF
+        /// controls can still be returned by a raw descendant walk, so IsOffscreen
+        /// is the reliable check (as is the element being absent altogether).
+        /// </summary>
+        public bool IsMainElementOffscreen(string automationId)
+        {
+            if (_window == null)
+                return true;
+            AutomationElement element = _window.FindFirst(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.AutomationIdProperty, automationId));
+            return element == null || element.Current.IsOffscreen;
+        }
+
         /// <summary>Accessible name (label) of the n-th button in the main window by automation id.</summary>
         public string MainButtonName(string automationId, int index = 0)
         {

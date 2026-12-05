@@ -48,12 +48,34 @@ namespace SkillTools
             if (skills.Count == 0)
             {
                 sb.AppendLine("(no skills installed)");
-                return sb.ToString().Trim();
+            }
+            else
+            {
+                foreach (SkillInfo skill in skills)
+                    sb.AppendLine(skill.FolderName + ": " + TruncateDescription(skill.Description, out _));
             }
 
-            foreach (SkillInfo skill in skills)
-                sb.AppendLine(skill.FolderName + ": " + TruncateDescription(skill.Description, out _));
+            AppendHarvestRule(sb);
             return sb.ToString().Trim();
+        }
+
+        /// <summary>
+        /// Self-improvement rule, on unless selfImprovement is 0/false. Tells the
+        /// agent to keep a procedure that worked as a skill, and to fix a skill it
+        /// used that was missing a step. The rule is deliberately narrow: a skill
+        /// must stand on its own, so one-off work and chat transcripts are excluded.
+        /// </summary>
+        private static void AppendHarvestRule(StringBuilder sb)
+        {
+            string value = ToolHelper.GetConfigValue("selfImprovement").Trim();
+            if (value == "0" || value.Equals("false", StringComparison.OrdinalIgnoreCase))
+                return;
+
+            sb.AppendLine();
+            sb.AppendLine("Self-improvement:");
+            sb.AppendLine("When you work out a non-trivial procedure (more than a single obvious step) and it has worked, save it before the final reply if it is likely to recur.");
+            sb.AppendLine("Update a skill you used when it was missing a step or had a wrong command. Otherwise create one.");
+            sb.AppendLine("Do not save one-off investigations, facts about the user, or a transcript of this chat. The skill must be usable with no memory of this conversation.");
         }
 
         public static string ViewSkill(string name, string relativePath)

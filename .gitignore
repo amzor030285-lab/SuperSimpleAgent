@@ -21,6 +21,10 @@ knowledge/
 memories/
 *.log
 
+# Local working notes and tool cache (not part of the product)
+UPSTREAM-PORT-PLAN.md
+.firecrawl/
+
 # OS files
 Thumbs.db
 desktop.ini

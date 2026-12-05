@@ -47,8 +47,20 @@ public static class ToolApproval
 
     public static bool TryParseApprovalPrompt(string text, out string toolName, out string arguments)
     {
+        string confidence;
+        return TryParseApprovalPrompt(text, out toolName, out arguments, out confidence);
+    }
+
+    /// <summary>
+    /// Parses an approval block, keeping the optional Jev confidence line for
+    /// callers that render their own dialog instead of reusing the CLI text.
+    /// </summary>
+    public static bool TryParseApprovalPrompt(string text, out string toolName,
+        out string arguments, out string confidence)
+    {
         toolName = null;
         arguments = null;
+        confidence = null;
 
         if (string.IsNullOrEmpty(text))
             return false;
@@ -74,6 +86,10 @@ public static class ToolApproval
         if (rest.StartsWith(ConfidencePrefix, StringComparison.Ordinal))
         {
             int confidenceLineEnd = rest.IndexOf('\n');
+            string confidenceLine = confidenceLineEnd >= 0
+                ? rest.Substring(0, confidenceLineEnd)
+                : rest;
+            confidence = confidenceLine.Substring(ConfidencePrefix.Length).Trim();
             rest = confidenceLineEnd >= 0 ? rest.Substring(confidenceLineEnd + 1) : string.Empty;
         }
 

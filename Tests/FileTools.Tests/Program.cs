@@ -215,10 +215,26 @@ namespace FileTools.Tests
                     ToolInvokeResult r = ToolClient.InvokeProduct(Exe, "grep_search",
                         new JObject { ["pattern"] = "needle", ["directory_path"] = root });
                     TestAssert.Equal(0, r.ExitCode, "exit");
-                    TestAssert.Contains(r.Text, "a.txt", "matched file reported");
-                    TestAssert.Contains(r.Text, "needle here", "matched line reported");
+                    TestAssert.Contains(r.Text, "a.txt:2:needle here", "matched line reported with its number");
                     TestAssert.True(r.Text.IndexOf("b.md", StringComparison.Ordinal) < 0,
                         "unmatched file must not appear, got: " + r.Text);
+                });
+
+                TestRunner.Run("grep_search.line_numbers", () =>
+                {
+                    if (!ToolClient.ProductExists("grep.exe"))
+                        TestRunner.Skip("grep.exe not packaged beside test EXE");
+
+                    string root = ws.Combine("greplines");
+                    Directory.CreateDirectory(root);
+                    File.WriteAllText(Path.Combine(root, "lines.txt"),
+                        "one\ntwo\nthree needle\nfour needle\n", new UTF8Encoding(false));
+
+                    ToolInvokeResult r = ToolClient.InvokeProduct(Exe, "grep_search",
+                        new JObject { ["pattern"] = "needle", ["directory_path"] = root });
+                    TestAssert.Equal(0, r.ExitCode, "exit");
+                    TestAssert.Contains(r.Text, "lines.txt:3:three needle", "third line numbered");
+                    TestAssert.Contains(r.Text, "lines.txt:4:four needle", "fourth line numbered");
                 });
 
                 TestRunner.Run("grep_search.file_pattern", () =>

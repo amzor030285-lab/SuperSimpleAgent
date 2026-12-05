@@ -123,6 +123,7 @@ namespace SuperSimpleAgentGUI
             FontHandler.ApplyCodeBlockFontFamily();
             LoadAndApplyFontSize();
             LoadAndApplyColors();
+            ApplyHistorySidebar();
             UpdateReasoningEffortLabel();
             string configuredMode = App.Config == null ? null : App.Config.GetConfigValue("approvalmode");
             string normalizedApprovalMode = ToolApproval.NormalizeMode(configuredMode);
@@ -291,6 +292,7 @@ namespace SuperSimpleAgentGUI
             processHandler.RunningToolReceived += OnRunningToolReceived;
             processHandler.ReadyReceived += OnReadyReceived;
             processHandler.ApprovalModeReceived += OnApprovalModeReceived;
+            processHandler.SessionNoticeReceived += OnSessionNotice;
 
             _tokenCount = 0;
             UpdateTokenStatus();
@@ -507,7 +509,7 @@ namespace SuperSimpleAgentGUI
             });
         }
 
-        private bool OnApprovalRequested(string toolName, string arguments)
+        private bool OnApprovalRequested(string toolName, string arguments, string confidence)
         {
             bool approved = false;
             // Run after queued stdout updates so the approval block's leading
@@ -527,14 +529,11 @@ namespace SuperSimpleAgentGUI
                     _streamingTurn.AppendText("\r\n");
                 }
 
-                string message = ToolApproval.FormatApprovalMessage(toolName, arguments);
-                MessageBoxResult result = MessageBox.Show(
-                    message,
-                    "Tool Call",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Question,
-                    MessageBoxResult.No);
-                approved = result == MessageBoxResult.Yes;
+                var dialog = new ApprovalDialog(toolName, arguments, confidence)
+                {
+                    Owner = this
+                };
+                approved = dialog.ShowDialog() == true;
             }));
             return approved;
         }
@@ -968,6 +967,9 @@ namespace SuperSimpleAgentGUI
                         "lastsession");
                 }
                 catch { }
+                // A cleared chat is no longer any saved session: forget the old
+                // name so the next sidebar switch cannot save over it.
+                SetCurrentSession(null);
                 StartLLMProcess();
             });
         }
@@ -985,6 +987,9 @@ namespace SuperSimpleAgentGUI
                 return;
 
             string name = dialog.SessionName;
+            // The CLI owns naming: it picks the title-based name for an empty
+            // dialog and adds -2, -3 ... on collision. Its "Session saved:"
+            // acknowledgement sets the current chat and refreshes the sidebar.
             processHandler.SendInput(string.IsNullOrEmpty(name) ? "/save" : "/save " + name);
         }
 
@@ -1015,7 +1020,16 @@ namespace SuperSimpleAgentGUI
             _streamingTurn = null;
             RenderHistoricTurns(sessionsDir, sessionName);
             EnterGeneratingMode();
+            // The name follows the CLI's "Session loaded:" acknowledgement.
             processHandler.SendInput("/load " + sessionName);
+        }
+
+        /// <summary>Window title follows the chat title; no title means the plain app name.</summary>
+        private void UpdateWindowTitle(string title)
+        {
+            Title = string.IsNullOrEmpty(title)
+                ? "Super Simple Agent"
+                : "Super Simple Agent — " + title;
         }
 
         /// <summary>
@@ -1026,9 +1040,10 @@ namespace SuperSimpleAgentGUI
         private void RenderHistoricTurns(string sessionsDir, string sessionName)
         {
             List<HistoricMessage> loaded = null;
+            string loadedTitle = null;
             try
             {
-                SessionStore.Load(sessionsDir, sessionName, out loaded);
+                SessionStore.Load(sessionsDir, sessionName, out loaded, out loadedTitle);
             }
             catch
             {
@@ -1037,6 +1052,8 @@ namespace SuperSimpleAgentGUI
 
             if (loaded == null)
                 return;
+
+            UpdateWindowTitle(loadedTitle);
 
             foreach (HistoricMessage msg in loaded)
             {

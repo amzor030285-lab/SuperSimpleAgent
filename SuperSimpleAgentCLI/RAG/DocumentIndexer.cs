@@ -160,9 +160,24 @@ namespace SuperSimpleAgentCLI.RAG
 
             if (pendingTexts.Count > 0)
             {
+                _onProgress(new IndexProgress
+                {
+                    Phase = StatusPipe.IndexingPhaseEmbedding,
+                    Current = 0,
+                    Total = pendingTexts.Count
+                });
                 try
                 {
-                    List<float[]> vectors = embeddings.EmbedBatch(pendingTexts);
+                    List<float[]> vectors = embeddings.EmbedBatch(pendingTexts,
+                        delegate(int done, int all)
+                        {
+                            _onProgress(new IndexProgress
+                            {
+                                Phase = StatusPipe.IndexingPhaseEmbedding,
+                                Current = done,
+                                Total = all
+                            });
+                        });
                     for (int i = 0; i < pendingChunks.Count; i++)
                     {
                         pendingChunks[i].Embedding = vectors[i];

@@ -1,0 +1,69 @@
+<Window x:Class="SuperSimpleAgentGUI.ApprovalDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Tool Call"
+        Height="360"
+        Width="540"
+        MinHeight="240"
+        MinWidth="360"
+        WindowStartupLocation="CenterOwner"
+        ResizeMode="CanResizeWithGrip"
+        ShowInTaskbar="False"
+        AutomationProperties.AutomationId="approvalDialog"
+        FocusManager.FocusedElement="{Binding ElementName=approvalNoButton}"
+        Background="{DynamicResource WindowBackgroundColorBrush}"
+        Foreground="{DynamicResource LabelTextColorBrush}">
+
+    <Grid Margin="10">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock x:Name="approvalToolName"
+                   Grid.Row="0"
+                   FontWeight="Bold"
+                   TextWrapping="Wrap"
+                   Foreground="{DynamicResource LabelTextColorBrush}"/>
+
+        <TextBlock x:Name="approvalConfidence"
+                   Grid.Row="1"
+                   Margin="0,4,0,4"
+                   Foreground="{DynamicResource LabelTextColorBrush}"/>
+
+        <ScrollViewer Grid.Row="2"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Auto"
+                      Background="{DynamicResource ChatBackgroundColorBrush}">
+            <TextBox x:Name="approvalArguments"
+                     IsReadOnly="True"
+                     TextWrapping="NoWrap"
+                     AcceptsReturn="True"
+                     FontFamily="Courier New"
+                     FontSize="12"
+                     Background="{DynamicResource ChatBackgroundColorBrush}"
+                     Foreground="{DynamicResource ChatTextColorBrush}"
+                     BorderThickness="0"/>
+        </ScrollViewer>
+
+        <StackPanel Grid.Row="3"
+                    Orientation="Horizontal"
+                    HorizontalAlignment="Right"
+                    Margin="0,10,0,0">
+            <Button x:Name="approvalYesButton"
+                    Content="Yes"
+                    Width="75"
+                    Height="23"
+                    Margin="0,0,8,0"
+                    Click="YesButton_Click"/>
+            <Button x:Name="approvalNoButton"
+                    Content="No"
+                    Width="75"
+                    Height="23"
+                    IsCancel="True"
+                    Click="NoButton_Click"/>
+        </StackPanel>
+    </Grid>
+</Window>

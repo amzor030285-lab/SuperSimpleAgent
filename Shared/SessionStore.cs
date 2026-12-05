@@ -1,8 +1,10 @@
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 
 /// <summary>
 /// JSON session persistence for SuperSimpleAgent. Stores a chat conversation as a
@@ -29,6 +31,7 @@ public static class SessionStore
     public class SessionInfo
     {
         public string Name;          // file name without ".json"
+        public string Title;         // human-readable title of the chat
         public string FullPath;
         public DateTime SavedAtUtc;
         public DateTime LastSavedAtUtc;
@@ -65,9 +68,31 @@ public static class SessionStore
     private sealed class Envelope<T>
     {
         public int Version;
+        public string Title;
         public DateTime SavedAtUtc;
         public DateTime LastSavedAtUtc;
         public List<T> Messages;
+    }
+
+    private const int TitleMaxLength = 60;
+
+    /// <summary>
+    /// A one-line title from what the user typed: whitespace collapsed to single
+    /// spaces, cut at a word boundary (or hard at 60 characters) with an ellipsis.
+    /// Null for an empty or image-only message. No model call involved.
+    /// </summary>
+    public static string MakeTitle(string prompt)
+    {
+        string text = Regex.Replace(prompt ?? string.Empty, @"\s+", " ").Trim();
+        if (text.Length == 0)
+            return null;
+        if (text.Length <= TitleMaxLength)
+            return text;
+
+        int cut = text.LastIndexOf(' ', TitleMaxLength);
+        if (cut < TitleMaxLength / 2)
+            cut = TitleMaxLength;
+        return text.Substring(0, cut).TrimEnd() + "...";
     }
 
     /// <summary>Directory, sanitized name and the full file path for a session file.</summary>
@@ -79,6 +104,12 @@ public static class SessionStore
 
     public static bool Save<T>(string dir, string name, List<T> messages, out string fullPath)
     {
+        return Save(dir, name, messages, null, out fullPath);
+    }
+
+    /// <summary>Saves with a human-readable chat title carried in the envelope.</summary>
+    public static bool Save<T>(string dir, string name, List<T> messages, string title, out string fullPath)
+    {
         fullPath = null;
         try
         {
@@ -87,6 +118,7 @@ public static class SessionStore
             Envelope<T> envelope = new Envelope<T>
             {
                 Version = CurrentVersion,
+                Title = string.IsNullOrEmpty(title) ? null : title,
                 SavedAtUtc = StableSavedAtUtc<T>(fullPath),
                 LastSavedAtUtc = DateTime.UtcNow,
                 Messages = messages ?? new List<T>()
@@ -108,6 +140,13 @@ public static class SessionStore
     /// </summary>
     public static bool SaveCapped<T>(string dir, string name, List<T> messages, long maxBytes, out string fullPath)
     {
+        return SaveCapped(dir, name, messages, null, maxBytes, out fullPath);
+    }
+
+    /// <summary>Size-capped save that keeps the chat title in the envelope.</summary>
+    public static bool SaveCapped<T>(string dir, string name, List<T> messages, string title,
+        long maxBytes, out string fullPath)
+    {
         fullPath = null;
         try
         {
@@ -128,6 +167,7 @@ public static class SessionStore
             Envelope<T> probe = new Envelope<T>
             {
                 Version = CurrentVersion,
+                Title = string.IsNullOrEmpty(title) ? null : title,
                 SavedAtUtc = savedAtUtc,
                 LastSavedAtUtc = DateTime.UtcNow,
                 Messages = new List<T>()
@@ -156,6 +196,7 @@ public static class SessionStore
             Envelope<T> envelope = new Envelope<T>
             {
                 Version = CurrentVersion,
+                Title = string.IsNullOrEmpty(title) ? null : title,
                 SavedAtUtc = savedAtUtc,
                 LastSavedAtUtc = DateTime.UtcNow,
                 Messages = kept
@@ -195,7 +236,18 @@ public static class SessionStore
 
     public static bool Load<T>(string dir, string name, out List<T> messages)
     {
+        string title;
+        return Load(dir, name, out messages, out title);
+    }
+
+    /// <summary>
+    /// Loads a session and its title. Files saved before titles existed still load:
+    /// the title is reconstructed from the first user message in that case.
+    /// </summary>
+    public static bool Load<T>(string dir, string name, out List<T> messages, out string title)
+    {
         messages = null;
+        title = null;
         try
         {
             string fullPath = Path.Combine(dir, SanitizeName(name) + ".json");
@@ -205,12 +257,66 @@ public static class SessionStore
             string json = File.ReadAllText(fullPath, Encoding.UTF8);
             Envelope<T> envelope = JsonConvert.DeserializeObject<Envelope<T>>(json);
             messages = envelope != null && envelope.Messages != null ? envelope.Messages : new List<T>();
+            title = envelope != null ? envelope.Title : null;
+            if (string.IsNullOrEmpty(title))
+            {
+                // The typed T is a concrete struct/class, not JObject, so derive
+                // the legacy title from the raw JSON instead of the typed list.
+                JObject root = JObject.Parse(json);
+                title = TitleFromRawMessages(root["Messages"] as JArray);
+            }
             return true;
         }
         catch
         {
             return false;
         }
+    }
+
+    private static string TitleFromRawJson(string json)
+    {
+        try
+        {
+            JObject root = JObject.Parse(json);
+            return TitleFromRawMessages(root["Messages"] as JArray);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Derives a display title from the first real user message of an old file.</summary>
+    private static string TitleFromRawMessages(JArray messages)
+    {
+        if (messages == null)
+            return null;
+        foreach (JToken token in messages)
+        {
+            JObject item = token as JObject;
+            if (item == null)
+                continue;
+            JToken role = item["Role"];
+            if (role == null || !string.Equals(role.ToString(), "user", StringComparison.OrdinalIgnoreCase))
+                continue;
+            JToken text = item["UserText"];
+            if (text == null || text.Type == JTokenType.Null)
+                text = item["Content"];
+            string raw = text != null ? text.ToString() : null;
+            if (!string.IsNullOrEmpty(raw))
+            {
+                // Old sessions have no UserText: their Content can carry injected
+                // memory/skills snapshots. A title must never expose those.
+                int paragraph = raw.IndexOf("\n\n", StringComparison.Ordinal);
+                if (paragraph > 0)
+                    raw = raw.Substring(0, paragraph);
+            }
+            string candidate = MakeTitle(raw);
+            if (!string.IsNullOrEmpty(candidate)
+                && !candidate.StartsWith(SummaryMarker, StringComparison.Ordinal))
+                return candidate;
+        }
+        return null;
     }
 
     /// <summary>Lists sessions newest-first. Ignores unreadable/corrupt files.</summary>
@@ -240,14 +346,17 @@ public static class SessionStore
 
             try
             {
-                Envelope<object> envelope =
-                    JsonConvert.DeserializeObject<Envelope<object>>(File.ReadAllText(file, Encoding.UTF8));
+                string json = File.ReadAllText(file, Encoding.UTF8);
+                Envelope<object> envelope = JsonConvert.DeserializeObject<Envelope<object>>(json);
                 if (envelope != null)
                 {
                     info.SavedAtUtc = envelope.SavedAtUtc;
                     info.LastSavedAtUtc = envelope.LastSavedAtUtc;
                     if (envelope.Messages != null)
                         info.MessageCount = envelope.Messages.Count;
+                    info.Title = string.IsNullOrEmpty(envelope.Title)
+                        ? TitleFromRawJson(json)
+                        : envelope.Title;
                 }
             }
             catch { }

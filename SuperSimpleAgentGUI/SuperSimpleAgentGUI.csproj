@@ -150,6 +150,9 @@
       <DependentUpon>MainWindow.xaml</DependentUpon>
       <SubType>Code</SubType>
     </Compile>
+    <Compile Include="MainWindow.History.cs">
+      <DependentUpon>MainWindow.xaml</DependentUpon>
+    </Compile>
     <Page Include="Options.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
@@ -163,6 +166,10 @@
       <Generator>MSBuild:Compile</Generator>
     </Page>
     <Page Include="ModelChooserDialog.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
+    <Page Include="ApprovalDialog.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
     </Page>
@@ -194,6 +201,9 @@
     </Compile>
     <Compile Include="ModelChooserDialog.xaml.cs">
       <DependentUpon>ModelChooserDialog.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="ApprovalDialog.xaml.cs">
+      <DependentUpon>ApprovalDialog.xaml</DependentUpon>
     </Compile>
     <Compile Include="ProcessHandler.cs" />
     <Compile Include="ScheduledTaskScheduler.cs" />

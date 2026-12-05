@@ -114,6 +114,9 @@
     <Compile Include="..\..\Shared\StatusPipe\StatusPipe.cs">
       <Link>Shared\StatusPipe\StatusPipe.cs</Link>
     </Compile>
+    <Compile Include="..\..\Shared\StatusPipe\StatusPipe.Indexing.cs">
+      <Link>Shared\StatusPipe\StatusPipe.Indexing.cs</Link>
+    </Compile>
     <Compile Include="..\..\SuperSimpleAgentCLI\RAG\VectorStore.cs">
       <Link>CLI\VectorStore.cs</Link>
     </Compile>

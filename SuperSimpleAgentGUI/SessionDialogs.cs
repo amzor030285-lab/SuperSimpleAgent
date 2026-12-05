@@ -218,8 +218,8 @@ namespace SuperSimpleAgentGUI
                 ? savedUtc.ToLocalTime()
                 : DateTime.MinValue;
             string when = local != DateTime.MinValue ? local.ToString("yyyy-MM-dd HH:mm") : "unknown";
-            double kb = (double)Info.SizeBytes / 1024.0;
-            return Info.Name + "  (" + when + ", " + Info.MessageCount + " msgs, " + kb.ToString("F1") + " KB)";
+            string title = string.IsNullOrEmpty(Info.Title) ? Info.Name : Info.Title;
+            return title + "  —  " + Info.MessageCount + " msgs  —  " + when + "  (" + Info.Name + ")";
         }
     }
 }

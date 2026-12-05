@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
@@ -7,11 +8,21 @@ using System.Threading.Tasks;
 
 namespace SuperSimpleAgentGUI
 {
+    public enum SessionNoticeKind
+    {
+        Saved,
+        Loaded,
+        Renamed,
+        Deleted
+    }
+
     public class ProcessHandler : IDisposable
     {
         private Process llmProcess;
         private bool disposed;
         private StringBuilder textBuffer = new StringBuilder(); // Buffer for incomplete text
+        private readonly StringBuilder sessionLineBuffer = new StringBuilder(); // CLI acknowledgement lines
+        private int _expectedSessionNotices; // >0 only after the GUI sent a session command
         private bool _streamAtStart = true; // Nothing of the stream has been consumed yet.
         private Regex _promptLinePattern = BuildPromptLinePattern(AppConstants.DefaultAssistantName);
 
@@ -19,10 +30,13 @@ namespace SuperSimpleAgentGUI
         public event Action<string> ErrorOccurred;
         public event Action<string> CliErrorReceived;
         public event Action GenerationComplete;
-        public event Func<string, string, bool> ApprovalRequested;
+        public event Func<string, string, string, bool> ApprovalRequested;
         public event Action<int> StatusReceived;
         public event Action<string> RunningToolReceived;
         public event Action ReadyReceived;
+
+        /// <summary>Raised for the CLI's "Session saved/loaded: &lt;name&gt;" lines.</summary>
+        public event Action<SessionNoticeKind, string> SessionNoticeReceived;
 
         /// <summary>Raised when the CLI reports the tool approval mode it runs in.</summary>
         public event Action<string> ApprovalModeReceived;
@@ -83,6 +97,8 @@ namespace SuperSimpleAgentGUI
                 llmProcess.StartInfo.Arguments = "--no-banners";
                 textBuffer.Clear();
                 streamBuffer.Clear();
+                sessionLineBuffer.Clear();
+                _expectedSessionNotices = 0;
                 _streamAtStart = true;
                 llmProcess.ErrorDataReceived += OnErrorDataReceived;
                 llmProcess.Start();
@@ -170,6 +186,8 @@ namespace SuperSimpleAgentGUI
                 {
                     // Encode multi-line text as single line: replace newlines with <<NEWLINE>> marker
                     string encodedInput = input.Replace("\r\n", "<<NEWLINE>>").Replace("\n", "<<NEWLINE>>").Replace("\r", "<<NEWLINE>>");
+                    if (IsSessionCommand(input))
+                        ExpectSessionNotice();
                     inputWriter.WriteLine(encodedInput);
                     return true;
                 }
@@ -186,6 +204,34 @@ namespace SuperSimpleAgentGUI
         {
             string command = string.IsNullOrEmpty(effort) ? "/reasoning" : "/reasoning " + effort;
             return SendInput(command);
+        }
+
+        /// <summary>Commands whose answer is a "Session ...: name" line.</summary>
+        private static bool IsSessionCommand(string input)
+        {
+            string text = (input ?? string.Empty).Trim();
+            string[] commands = { "/save", "/load", "/rename", "/delete" };
+            foreach (string command in commands)
+            {
+                if (text == command
+                    || text.StartsWith(command + " ", StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Opens a window in which the next "Session ..." lines are taken as the
+        /// CLI's answer. Outside it, model or tool output that merely looks like
+        /// such a line must never retarget the current session.
+        /// </summary>
+        private void ExpectSessionNotice()
+        {
+            lock (sessionLineBuffer)
+            {
+                _expectedSessionNotices++;
+                sessionLineBuffer.Length = 0;
+            }
         }
 
         public bool SendReload()
@@ -377,14 +423,17 @@ namespace SuperSimpleAgentGUI
         {
             string toolName;
             string arguments;
-            if (!ToolApproval.TryParseApprovalPrompt(approvalBlock, out toolName, out arguments))
+            string confidence;
+            if (!ToolApproval.TryParseApprovalPrompt(
+                approvalBlock, out toolName, out arguments, out confidence))
             {
                 ErrorOccurred?.Invoke("Failed to parse tool approval prompt.");
                 SendApprovalResponse(false);
                 return;
             }
 
-            bool approved = ApprovalRequested != null && ApprovalRequested(toolName, arguments);
+            bool approved = ApprovalRequested != null
+                && ApprovalRequested(toolName, arguments, confidence);
 
             SendApprovalResponse(approved);
         }
@@ -496,12 +545,104 @@ namespace SuperSimpleAgentGUI
                 // Normalize line endings for Windows display
                 filteredText = NormalizeLineEndings(filteredText);
 
+                ParseSessionNotices(filteredText);
+
                 // Raise event immediately for real-time streaming
                 if (!string.IsNullOrEmpty(filteredText))
                 {
                     OutputReceived?.Invoke(filteredText);
                 }
             }
+        }
+
+        /// <summary>
+        /// The CLI confirms /save, /load, /rename and /delete on stdout with the
+        /// final name it chose (including auto-names and collision suffixes). Only
+        /// complete lines are acted on, and only while the GUI expects an answer:
+        /// a model reply that happens to contain such a line must not retarget the
+        /// current session.
+        /// </summary>
+        private void ParseSessionNotices(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+                return;
+
+            List<KeyValuePair<SessionNoticeKind, string>> notices = null;
+            lock (sessionLineBuffer)
+            {
+                if (_expectedSessionNotices <= 0)
+                {
+                    sessionLineBuffer.Length = 0;
+                    return;
+                }
+
+                sessionLineBuffer.Append(text);
+                string buffered = sessionLineBuffer.ToString();
+                int consumed = 0;
+                while (true)
+                {
+                    int newline = buffered.IndexOf('\n', consumed);
+                    if (newline < 0)
+                        break;
+
+                    string line = buffered.Substring(consumed, newline - consumed).Trim();
+                    consumed = newline + 1;
+
+                    SessionNoticeKind kind;
+                    string name;
+                    if (!TryParseSessionNotice(line, out kind, out name))
+                        continue;
+
+                    _expectedSessionNotices--;
+                    if (notices == null)
+                        notices = new List<KeyValuePair<SessionNoticeKind, string>>();
+                    notices.Add(new KeyValuePair<SessionNoticeKind, string>(kind, name));
+                    if (_expectedSessionNotices <= 0)
+                    {
+                        consumed = buffered.Length;
+                        break;
+                    }
+                }
+
+                if (consumed > 0)
+                    sessionLineBuffer.Remove(0, consumed);
+            }
+
+            if (notices != null)
+            {
+                foreach (KeyValuePair<SessionNoticeKind, string> notice in notices)
+                    SessionNoticeReceived?.Invoke(notice.Key, notice.Value);
+            }
+        }
+
+        private static bool TryParseSessionNotice(string line, out SessionNoticeKind kind, out string name)
+        {
+            kind = SessionNoticeKind.Saved;
+            name = null;
+            if (line.StartsWith("Session saved: ", StringComparison.Ordinal))
+            {
+                kind = SessionNoticeKind.Saved;
+                name = line.Substring(15).Trim();
+            }
+            else if (line.StartsWith("Session loaded: ", StringComparison.Ordinal))
+            {
+                kind = SessionNoticeKind.Loaded;
+                name = line.Substring(16).Trim();
+                int suffix = name.IndexOf(" (", StringComparison.Ordinal);
+                if (suffix > 0)
+                    name = name.Substring(0, suffix).Trim();
+            }
+            else if (line.StartsWith("Session renamed: ", StringComparison.Ordinal))
+            {
+                kind = SessionNoticeKind.Renamed;
+                name = line.Substring(17).Trim();
+            }
+            else if (line.StartsWith("Session deleted: ", StringComparison.Ordinal))
+            {
+                kind = SessionNoticeKind.Deleted;
+                name = line.Substring(17).Trim();
+            }
+            return !string.IsNullOrEmpty(name);
         }
 
         private string NormalizeLineEndings(string text)
@@ -532,6 +673,8 @@ namespace SuperSimpleAgentGUI
             StatusReceived = null;
             RunningToolReceived = null;
             ReadyReceived = null;
+            ApprovalModeReceived = null;
+            SessionNoticeReceived = null;
             if (llmProcess != null)
             {
                 // HasExited on a Process whose Start() never ran raises instead

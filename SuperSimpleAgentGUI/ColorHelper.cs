@@ -163,6 +163,7 @@ namespace SuperSimpleAgentGUI
 
         public const string ThemeKey = "theme";
         public const string ThemeSystem = "system";
+        public const string ThemeXp = "xp";
         public const string ThemeLight = "light";
         public const string ThemeDark = "dark";
         public const string ThemeClaudeCode = "claudecode";
@@ -179,7 +180,7 @@ namespace SuperSimpleAgentGUI
         /// </summary>
         public static readonly string[] ThemeOrder =
         {
-            ThemeSystem, ThemeLight, ThemeDark, ThemeClaudeCode, ThemeGithubDark,
+            ThemeSystem, ThemeXp, ThemeLight, ThemeDark, ThemeClaudeCode, ThemeGithubDark,
             ThemeGithubDarkDimmed, ThemeDracula, ThemeCatppuccinMocha, ThemeOneDark,
             ThemeSolarizedDark, ThemeGithubLight
         };
@@ -190,6 +191,26 @@ namespace SuperSimpleAgentGUI
         public static readonly Dictionary<string, Dictionary<string, Color>> ThemePalettes =
             new Dictionary<string, Dictionary<string, Color>>(StringComparer.OrdinalIgnoreCase)
         {
+            {
+                ThemeXp,
+                new Dictionary<string, Color>
+                {
+                    { "WindowBackgroundColorBrush", Color.FromArgb(0xFF, 0xEC, 0xE9, 0xD8) },
+                    { "ChatBackgroundColorBrush", Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF) },
+                    { "ChatTextColorBrush", Color.FromArgb(0xFF, 0x0A, 0x0A, 0x0A) },
+                    { "CodeBlockBackgroundColorBrush", Color.FromArgb(0xFF, 0xF5, 0xF4, 0xEA) },
+                    { "ButtonTextColorBrush", Color.FromArgb(0xFF, 0x00, 0x00, 0x00) },
+                    { "LabelTextColorBrush", Color.FromArgb(0xFF, 0x00, 0x00, 0x00) },
+                    { "ButtonBackgroundBrush", Color.FromArgb(0xFF, 0xEC, 0xE9, 0xD8) },
+                    { "ButtonBorderBrush", Color.FromArgb(0xFF, 0x00, 0x3C, 0x74) },
+                    { "UserBubbleBackgroundBrush", Color.FromArgb(0xFF, 0xEC, 0xE9, 0xD8) },
+                    { "CodeBlockHeaderBrush", Color.FromArgb(0xFF, 0xD6, 0xD2, 0xC2) },
+                    { "LinkBrush", Color.FromArgb(0xFF, 0x00, 0x00, 0xCC) },
+                    { "RoleLabelBrush", Color.FromArgb(0xFF, 0x4A, 0x4A, 0x4A) },
+                    { "TableBorderBrush", Color.FromArgb(0xFF, 0x00, 0x3C, 0x74) },
+                    { "TableHeaderBackgroundBrush", Color.FromArgb(0xFF, 0xD6, 0xD2, 0xC2) }
+                }
+            },
             {
                 ThemeLight,
                 new Dictionary<string, Color>
@@ -399,6 +420,8 @@ namespace SuperSimpleAgentGUI
         {
             switch (theme)
             {
+                case ThemeSystem: return "System";
+                case ThemeXp: return "Windows XP";
                 case ThemeLight: return "Light";
                 case ThemeDark: return "Dark";
                 case ThemeClaudeCode: return "Claude Code";
@@ -420,7 +443,8 @@ namespace SuperSimpleAgentGUI
         {
             return GetPalette(theme) != null
                 && theme != ThemeLight
-                && theme != ThemeGithubLight;
+                && theme != ThemeGithubLight
+                && theme != ThemeXp;
         }
 
         /// <summary>

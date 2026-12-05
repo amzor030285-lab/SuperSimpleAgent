@@ -180,6 +180,11 @@ namespace SuperSimpleAgentCLI.RAG
                 Program.StatusPipe.PublishLine(StatusPipe.FormatIndexingProgress(
                     progress.Current, progress.Total, progress.File));
             }
+            else if (string.Equals(progress.Phase, StatusPipe.IndexingPhaseEmbedding, StringComparison.OrdinalIgnoreCase))
+            {
+                Program.StatusPipe.PublishLine(StatusPipe.FormatIndexingEmbedding(
+                    progress.Current, progress.Total));
+            }
             else if (string.Equals(progress.Phase, StatusPipe.IndexingPhaseDone, StringComparison.OrdinalIgnoreCase))
             {
                 Program.StatusPipe.PublishLine(StatusPipe.FormatIndexingDone(progress.FileCount));

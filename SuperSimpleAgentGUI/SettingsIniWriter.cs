@@ -134,6 +134,7 @@ namespace SuperSimpleAgentGUI
                 "codeblockfontfamily=",
                 "customfontfamily=",
                 "fontsize=" + AppConstants.DefaultChatFontSize,
+                "historysidebar=1",
                 "markdownparsing=1",
                 "thinkingdisplay=collapsed",
                 "toolcalldisplay=collapsed",
@@ -147,6 +148,9 @@ namespace SuperSimpleAgentGUI
             return new List<string>
             {
                 "ragenabled=0",
+                "historyragenabled=0",
+                "historyragcount=3",
+                "historyragminscore=0.35",
                 "ragallowedextensions=" + allowedExt,
                 "indexchunkoverlap=10",
                 "indexchunklines=60",
