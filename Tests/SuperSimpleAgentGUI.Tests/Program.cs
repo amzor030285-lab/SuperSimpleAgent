@@ -1087,7 +1087,17 @@ namespace SuperSimpleAgentGUI.Tests
                         gui.StartTurn("keep this turn running", 30000);
                         gui.SelectListItemInWindow("Super Simple Agent", "historyList",
                             "Other chat", 10000);
+                        // The refusal is rendered through Dispatcher.BeginInvoke,
+                        // so poll instead of reading once after the selection.
                         string text = gui.GetAllText();
+                        DateTime noticeDeadline = DateTime.UtcNow.AddSeconds(5);
+                        while (text.IndexOf("Stop the current answer before switching chats.",
+                                   StringComparison.Ordinal) < 0
+                            && DateTime.UtcNow < noticeDeadline)
+                        {
+                            Thread.Sleep(250);
+                            text = gui.GetAllText();
+                        }
                         TestAssert.Contains(text, "Stop the current answer before switching chats.",
                             "the switch is refused with an explanation");
                         TestAssert.True(text.IndexOf("other chat prompt", StringComparison.Ordinal) < 0,
@@ -1115,26 +1125,41 @@ namespace SuperSimpleAgentGUI.Tests
                     using (GuiDriver gui = new GuiDriver(ws.Path))
                     {
                         gui.WaitUntilReady(30000);
-                        TestAssert.True(!gui.IsMainElementOffscreen("historyList"),
-                            "sidebar visible on first start");
+                        gui.WaitForMainElementOffscreen("historyList", false, 10000);
                         gui.ClickMainButton("historyButton");
-                        bool hidden = gui.IsMainElementOffscreen("historyList");
-                        TestAssert.True(hidden, "history button collapses the sidebar");
-                        TestAssert.Equal("0",
-                            new ConfigHandler(Path.Combine(ws.Path, "LLMSettings.ini"))
-                                .GetConfigValue("historysidebar"),
-                            "hidden state written to the INI");
+                        gui.WaitForMainElementOffscreen("historyList", true, 10000);
+
+                        // The click's handler writes the INI before the UI thread
+                        // can answer; the sidebar wait above already proves it
+                        // finished, so a short retry is enough for a transient
+                        // share violation.
+                        string sidebarValue = null;
+                        Exception lastError = null;
+                        DateTime iniDeadline = DateTime.UtcNow.AddSeconds(5);
+                        while (DateTime.UtcNow < iniDeadline)
+                        {
+                            try
+                            {
+                                sidebarValue = new ConfigHandler(Path.Combine(ws.Path, "LLMSettings.ini"))
+                                    .GetConfigValue("historysidebar");
+                            }
+                            catch (Exception ex) { lastError = ex; }
+                            if (sidebarValue == "0")
+                                break;
+                            Thread.Sleep(200);
+                        }
+                        TestAssert.Equal("0", sidebarValue,
+                            "hidden state written to the INI"
+                                + (lastError == null ? "" : " (last read error: " + lastError.Message + ")"));
                     }
 
                     // Restart: the hidden state must survive.
                     using (GuiDriver gui = new GuiDriver(ws.Path))
                     {
                         gui.WaitUntilReady(30000);
-                        TestAssert.True(gui.IsMainElementOffscreen("historyList"),
-                            "sidebar still hidden after a restart");
+                        gui.WaitForMainElementOffscreen("historyList", true, 10000);
                         gui.ClickMainButton("historyButton");
-                        TestAssert.True(!gui.IsMainElementOffscreen("historyList"),
-                            "history button shows it again");
+                        gui.WaitForMainElementOffscreen("historyList", false, 10000);
                     }
                 }
             });
@@ -2025,7 +2050,15 @@ namespace SuperSimpleAgentGUI.Tests
                 {
                     System.Net.HttpListenerContext context;
                     try { context = _listener.GetContext(); }
-                    catch { return; }
+                    catch
+                    {
+                        // A transient listener error must not silently kill the
+                        // fake gate for the rest of the test, nor spin the CPU.
+                        if (!_running)
+                            return;
+                        Thread.Sleep(50);
+                        continue;
+                    }
                     Interlocked.Increment(ref _requestCount);
                     try
                     {
@@ -2044,6 +2077,7 @@ namespace SuperSimpleAgentGUI.Tests
             {
                 _running = false;
                 try { _listener.Stop(); } catch { }
+                try { _listener.Close(); } catch { }
                 if (_thread != null && _thread.IsAlive)
                     _thread.Join(2000);
             }
@@ -2067,8 +2101,9 @@ namespace SuperSimpleAgentGUI.Tests
             foreach (string file in files)
             {
                 string src = Path.Combine(srcDir, file);
-                if (File.Exists(src))
-                    File.Copy(src, Path.Combine(destDir, file), true);
+                if (!File.Exists(src))
+                    throw new TestFailureException("missing packaged tool file: " + src);
+                File.Copy(src, Path.Combine(destDir, file), true);
             }
             File.AppendAllText(Path.Combine(ws.Path, "LLMSettings.ini"),
                 "\r\n[Tools]\r\ntools=run_shell_command\r\n");

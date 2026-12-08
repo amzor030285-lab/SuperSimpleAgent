@@ -17,9 +17,11 @@ namespace SuperSimpleAgentGUI
     {
         private sealed class HistoryEntry
         {
-            public string Name;
-            public string Group;
-            public string Display;
+            // WPF grouping resolves members through TypeDescriptor, which only
+            // sees properties - public fields would silently never group.
+            public string Name { get; set; }
+            public string Group { get; set; }
+            public string Display { get; set; }
 
             public override string ToString()
             {
@@ -29,6 +31,7 @@ namespace SuperSimpleAgentGUI
 
         private string _currentSession;
         private string _pendingSwitchTarget;
+        private bool _switchInFlight;
         private bool _suppressHistorySelection;
 
         /// <summary>Applies the saved show/hide state and fills the list.</summary>
@@ -48,6 +51,29 @@ namespace SuperSimpleAgentGUI
         {
             OnUiBackground(() =>
             {
+                if (kind == SessionNoticeKind.Failed)
+                {
+                    // The command was answered with an error. A failed /save
+                    // still lets the /load proceed, so only a failed /load
+                    // restores the old transcript and releases the input.
+                    string command = name;
+                    bool wasSwitching = _switchInFlight;
+                    _pendingSwitchTarget = null;
+                    if (!wasSwitching)
+                        return;
+                    if (command == "/load")
+                    {
+                        _switchInFlight = false;
+                        RecoverFailedSwitch();
+                    }
+                    ChatTurn notice = AddTurn();
+                    notice.AppendText(command == "/load"
+                        ? "Could not switch to that chat."
+                        : "Could not save the current chat before switching.");
+                    notice.Complete();
+                    ScrollChatToEnd();
+                    return;
+                }
                 if (kind == SessionNoticeKind.Saved && _pendingSwitchTarget != null)
                 {
                     // The save belongs to the chat we are leaving; the load that
@@ -57,7 +83,10 @@ namespace SuperSimpleAgentGUI
                     return;
                 }
                 if (kind == SessionNoticeKind.Loaded)
+                {
                     _pendingSwitchTarget = null;
+                    _switchInFlight = false;
+                }
                 if (kind == SessionNoticeKind.Deleted)
                 {
                     SetCurrentSession(null);
@@ -67,25 +96,34 @@ namespace SuperSimpleAgentGUI
             });
         }
 
+        /// <summary>
+        /// Restores the chat that is still authoritative in the CLI after a
+        /// switch could not be completed. Must run on the UI thread.
+        /// </summary>
+        private void RecoverFailedSwitch()
+        {
+            _pendingSwitchTarget = null;
+            _switchInFlight = false;
+            // The switch already rendered the target transcript: clear it first,
+            // or the old chat is appended below it.
+            EndStreamingTurn();
+            _chatTurns.Clear();
+            _streamingTurn = null;
+            if (!string.IsNullOrEmpty(_currentSession))
+                RenderHistoricTurns(
+                    Workspace.SessionDirectory(AppDomain.CurrentDomain.BaseDirectory),
+                    _currentSession);
+            SetInputControlsEnabled(true);
+            RefreshHistoryList();
+        }
+
         /// <summary>Tracks the active session name, its title and the sidebar selection.</summary>
         private void SetCurrentSession(string name)
         {
             _currentSession = name;
-            string title = null;
-            if (!string.IsNullOrEmpty(name))
-            {
-                foreach (SessionStore.SessionInfo info in SessionStore.List(
-                    Workspace.SessionDirectory(AppDomain.CurrentDomain.BaseDirectory)))
-                {
-                    if (string.Equals(info.Name, name, StringComparison.OrdinalIgnoreCase))
-                    {
-                        title = info.Title;
-                        break;
-                    }
-                }
-            }
-            UpdateWindowTitle(title);
-            RefreshHistoryList();
+            // RefreshHistoryList returns the title of the current session from
+            // the listing it already reads, so this is one scan, not two.
+            UpdateWindowTitle(RefreshHistoryList());
         }
 
         private void historyButton_Click(object sender, RoutedEventArgs e)
@@ -99,9 +137,13 @@ namespace SuperSimpleAgentGUI
                 RefreshHistoryList();
         }
 
-        /// <summary>Lists sessions newest-first, grouped into Today/Yesterday/Older.</summary>
-        private void RefreshHistoryList()
+        /// <summary>
+        /// Lists sessions newest-first, grouped into Today/Yesterday/Older, and
+        /// returns the title of the current session (or null).
+        /// </summary>
+        private string RefreshHistoryList()
         {
+            string currentTitle = null;
             _suppressHistorySelection = true;
             try
             {
@@ -125,6 +167,8 @@ namespace SuperSimpleAgentGUI
                         : when.Date == today.AddDays(-1) ? "Yesterday"
                         : "Older";
                     string title = string.IsNullOrEmpty(info.Title) ? info.Name : info.Title;
+                    if (string.Equals(info.Name, _currentSession, StringComparison.OrdinalIgnoreCase))
+                        currentTitle = info.Title; // raw title; the window has its own fallback
                     string whenText = when == DateTime.MinValue
                         ? "unknown"
                         : when.ToString("yyyy-MM-dd HH:mm");
@@ -158,6 +202,7 @@ namespace SuperSimpleAgentGUI
             {
                 _suppressHistorySelection = false;
             }
+            return currentTitle;
         }
 
         private void historyList_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -186,12 +231,25 @@ namespace SuperSimpleAgentGUI
                 return;
             }
 
+            if (processHandler == null || !processHandler.IsProcessRunning)
+            {
+                // The CLI is restarting. Drop the selection so clicking the same
+                // row again still raises SelectionChanged.
+                _suppressHistorySelection = true;
+                historyList.SelectedItem = null;
+                _suppressHistorySelection = false;
+                return;
+            }
+
             // Persist the chat we are leaving, then load the picked one through
             // the same pipe command the Load button sends.
+            // A switch is in flight even when there is no current chat to save.
+            _switchInFlight = true;
+            bool saveFailed = false;
             if (!string.IsNullOrEmpty(_currentSession))
             {
                 _pendingSwitchTarget = entry.Name;
-                processHandler.SendInput("/save " + _currentSession);
+                saveFailed = !processHandler.SendInput("/save " + _currentSession);
             }
             else
             {
@@ -204,7 +262,29 @@ namespace SuperSimpleAgentGUI
             RenderHistoricTurns(Workspace.SessionDirectory(AppDomain.CurrentDomain.BaseDirectory), entry.Name);
             EnterGeneratingMode();
             // The name follows the CLI's "Session loaded:" acknowledgement.
-            processHandler.SendInput("/load " + entry.Name);
+            bool loadFailed = !processHandler.SendInput("/load " + entry.Name);
+            if (loadFailed)
+            {
+                // The CLI exited between the liveness check and the write: no
+                // acknowledgement will ever arrive, so recover here.
+                RecoverFailedSwitch();
+            }
+
+            // Report after all clears/renders, or the notices vanish with them.
+            if (loadFailed)
+            {
+                ChatTurn notice = AddTurn();
+                notice.AppendText("Could not switch to that chat.");
+                notice.Complete();
+            }
+            if (saveFailed)
+            {
+                ChatTurn saveNotice = AddTurn();
+                saveNotice.AppendText("Could not save the current chat before switching.");
+                saveNotice.Complete();
+            }
+            if (loadFailed || saveFailed)
+                ScrollChatToEnd();
         }
 
         private void deleteHistoryButton_Click(object sender, RoutedEventArgs e)
@@ -221,8 +301,17 @@ namespace SuperSimpleAgentGUI
 
             if (string.Equals(_currentSession, entry.Name, StringComparison.OrdinalIgnoreCase))
             {
+                if (processHandler == null || !processHandler.IsProcessRunning)
+                {
+                    // No CLI to keep in sync: honour the confirmed deletion
+                    // without a misleading "CLI is not running" popup.
+                    SessionStore.Delete(
+                        Workspace.SessionDirectory(AppDomain.CurrentDomain.BaseDirectory), entry.Name);
+                    SetCurrentSession(null);
+                    return;
+                }
                 // Let the CLI delete it too, so its active-session name is cleared
-                // and the chat cannot stay excluded from history under a dead name.
+                // and the chat cannot stay excluded of history under a dead name.
                 processHandler.SendInput("/delete " + entry.Name);
             }
             else
@@ -246,6 +335,16 @@ namespace SuperSimpleAgentGUI
 
             if (string.Equals(_currentSession, entry.Name, StringComparison.OrdinalIgnoreCase))
             {
+                if (processHandler == null || !processHandler.IsProcessRunning)
+                {
+                    // No CLI to keep in sync: rename on disk and follow it locally.
+                    string fallbackError = SessionStore.Rename(dir, entry.Name, dialog.SessionName);
+                    if (fallbackError != null)
+                        MessageBox.Show(fallbackError, "Chat History", MessageBoxButton.OK, MessageBoxImage.Error);
+                    else
+                        SetCurrentSession(dialog.SessionName);
+                    return;
+                }
                 // The CLI must adopt the new name too, or it keeps excluding the
                 // old one and the renamed chat can retrieve itself.
                 processHandler.SendInput("/rename " + entry.Name + " " + dialog.SessionName);

@@ -19,58 +19,66 @@ namespace SuperSimpleAgentCLI.RAG
     {
         private const string CurrentSession = "lastsession";
 
-        private sealed class HistoryManifest
-        {
-            public string Model;
-            public int Count;
-            public long BuiltAtUtc;
-        }
-
-        /// <summary>Builds or incrementally refreshes the history index. Returns chunk count.</summary>
-        public static int IndexNow(ConfigHandler config)
-        {
-            return IndexNow(config, null);
-        }
+        // Retrieval runs on every turn; the sessions folder rarely changes twice
+        // in two seconds, so a refresh inside this window reuses the last scan.
+        private static DateTime _lastRefreshUtc;
+        private static string _lastRefreshModel;
+        private static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(2);
 
         /// <summary>
         /// Builds or incrementally refreshes the history index, leaving out the
         /// chat that is currently open (the caller's active session name) so a
-        /// conversation can never retrieve itself. Returns the chunk count.
+        /// conversation can never retrieve itself. The loaded store is returned
+        /// so the caller searches it instead of reading vectors.bin twice.
         /// </summary>
-        public static int IndexNow(ConfigHandler config, string excludeSession)
+        public static int IndexNow(ConfigHandler config, string excludeSession, out VectorStore store)
         {
+            store = new VectorStore();
             if (config == null || !config.GetConfigBool("historyragenabled", false))
-                return 0;
-
-            EmbeddingsClient embeddings = EmbeddingsClient.CreateFromConfig(config);
-            if (embeddings == null)
                 return 0;
 
             string sessionsDir = Workspace.SessionDirectory(AppDomain.CurrentDomain.BaseDirectory);
             string indexDir = HistoryIndexDirectory(sessionsDir);
             string vectorPath = Path.Combine(indexDir, "vectors.bin");
             string manifestPath = Path.Combine(indexDir, "manifest.json");
-            HistoryManifest manifest = LoadManifest(manifestPath);
-            VectorStore store = VectorStore.Load(vectorPath);
+            store = VectorStore.Load(vectorPath);
 
-            bool reset = manifest == null
-                || !string.Equals(manifest.Model, embeddings.ModelName, StringComparison.Ordinal);
+            // Fresh install: the folder is created with the first saved session.
+            if (!Directory.Exists(sessionsDir))
+                return store.Count;
+
+            // Only throttle a window that actually had a successful scan with
+            // the same embeddings model: a failed call must be retried, a clock
+            // step backwards must not stop refreshes, and a model change (/reload)
+            // must never reuse vectors embedded by the previous model.
+            EmbeddingsClient embeddings = EmbeddingsClient.CreateFromConfig(config);
+            if (embeddings == null)
+                return store.Count;
+
+            TimeSpan sinceRefresh = DateTime.UtcNow - _lastRefreshUtc;
+            if (sinceRefresh > TimeSpan.Zero && sinceRefresh < RefreshInterval
+                && string.Equals(_lastRefreshModel, embeddings.ModelName, StringComparison.Ordinal))
+                return store.Count;
+
+            JObject manifest = LoadManifestRoot(manifestPath);
+            string storedModel = manifest == null ? null : (string)manifest["Model"];
+            JObject stamps = manifest == null
+                ? new JObject()
+                : (manifest["Mtime"] as JObject ?? new JObject());
+
+            bool reset = !string.Equals(storedModel, embeddings.ModelName, StringComparison.Ordinal);
             if (reset)
             {
+                // A model change rebuilds everything: keeping the old timestamps
+                // would skip every unchanged session and leave an empty index.
                 store = new VectorStore();
-                manifest = new HistoryManifest { Model = embeddings.ModelName, Count = 0 };
-            }
-
-            // A model change rebuilds everything: keeping the old timestamps would
-            // skip every unchanged session and leave a permanently empty index.
-            JObject stamps = reset ? new JObject() : LoadStamps(manifestPath);
-            // Stamps over an empty store mean vectors.bin was lost or unreadable:
-            // trusting the stamps would keep the index empty until a session changes.
-            if (!reset && store.Count == 0 && stamps.Count > 0)
-            {
-                reset = true;
                 stamps = new JObject();
-                manifest.Count = 0;
+            }
+            else if (store.Count == 0 && stamps.Count > 0)
+            {
+                // Stamps over an empty store mean vectors.bin was lost or
+                // unreadable: trusting them would keep the index empty forever.
+                stamps = new JObject();
             }
 
             int maxChars = Math.Max(200, config.GetConfigInt("ragmaxsnippetlength", 2000));
@@ -100,7 +108,9 @@ namespace SuperSimpleAgentCLI.RAG
             foreach (KeyValuePair<string, long> pair in mtimes)
             {
                 JToken previous = stamps[pair.Key];
-                long previousTicks = previous == null ? 0 : previous.Value<long>();
+                long previousTicks = previous != null && previous.Type == JTokenType.Integer
+                    ? previous.Value<long>()
+                    : 0;
                 if (previousTicks != 0 && pair.Value <= previousTicks)
                     continue;
 
@@ -149,17 +159,19 @@ namespace SuperSimpleAgentCLI.RAG
             {
                 Directory.CreateDirectory(indexDir);
                 store.Save(vectorPath);
-                manifest.Count = store.Count;
-                manifest.BuiltAtUtc = DateTime.UtcNow.Ticks;
                 File.WriteAllText(manifestPath,
                     JsonConvert.SerializeObject(new
                     {
-                        Model = manifest.Model,
-                        Count = manifest.Count,
-                        BuiltAtUtc = manifest.BuiltAtUtc,
+                        Model = embeddings.ModelName,
+                        Count = store.Count,
+                        BuiltAtUtc = DateTime.UtcNow.Ticks,
                         Mtime = stamps
                     }, Formatting.None), Encoding.UTF8);
             }
+            // Stamp only a successful scan: a failed embeddings call is retried
+            // on the next turn instead of being skipped for the throttle window.
+            _lastRefreshUtc = DateTime.UtcNow;
+            _lastRefreshModel = embeddings.ModelName;
             return store.Count;
         }
 
@@ -175,7 +187,8 @@ namespace SuperSimpleAgentCLI.RAG
 
             try
             {
-                int count = IndexNow(config, excludeSession);
+                VectorStore store;
+                int count = IndexNow(config, excludeSession, out store);
                 if (count == 0)
                     return null;
 
@@ -187,10 +200,12 @@ namespace SuperSimpleAgentCLI.RAG
                     return null;
 
                 string sessionsDir = Workspace.SessionDirectory(AppDomain.CurrentDomain.BaseDirectory);
-                string vectorPath = Path.Combine(HistoryIndexDirectory(sessionsDir), "vectors.bin");
-                VectorStore store = VectorStore.Load(vectorPath);
                 int topK = Math.Max(1, config.GetConfigInt("historyragcount", 3));
                 double minScore = ParseScore(config.GetConfigValue("historyragminscore", "0.35"));
+                // The injected pair is capped exactly like the indexed text, and
+                // each session is read once even when several hits land in it.
+                int maxChars = Math.Max(200, config.GetConfigInt("ragmaxsnippetlength", 2000));
+                var pairCache = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
                 // The open chat's vectors are kept in the index, so ask for extra
                 // hits: filtered ones must not crowd out the other chats.
                 List<ChunkHit> hits = store.Search(queryVector[0], topK + 32);
@@ -206,8 +221,13 @@ namespace SuperSimpleAgentCLI.RAG
                     if (!string.IsNullOrEmpty(excludeSession)
                         && string.Equals(hit.Chunk.File, excludeSession, StringComparison.OrdinalIgnoreCase))
                         continue;
-                    List<string> chunks = ReadPairs(
-                        Path.Combine(sessionsDir, hit.Chunk.File + ".json"), int.MaxValue);
+                    List<string> chunks;
+                    if (!pairCache.TryGetValue(hit.Chunk.File, out chunks))
+                    {
+                        chunks = ReadPairs(
+                            Path.Combine(sessionsDir, hit.Chunk.File + ".json"), maxChars);
+                        pairCache[hit.Chunk.File] = chunks;
+                    }
                     int index = hit.Chunk.StartLine - 1;
                     if (index < 0 || index >= chunks.Count)
                         continue;
@@ -236,33 +256,18 @@ namespace SuperSimpleAgentCLI.RAG
             return Path.Combine(Path.GetDirectoryName(sessionsDir) ?? ".", "rag-index", "history");
         }
 
-        private static HistoryManifest LoadManifest(string path)
+        private static JObject LoadManifestRoot(string path)
         {
             if (!File.Exists(path))
                 return null;
             try
             {
-                return JsonConvert.DeserializeObject<HistoryManifest>(File.ReadAllText(path, Encoding.UTF8));
+                // One parse feeds both the model check and the per-file stamps.
+                return JObject.Parse(File.ReadAllText(path, Encoding.UTF8));
             }
             catch
             {
                 return null;
-            }
-        }
-
-        private static JObject LoadStamps(string path)
-        {
-            if (!File.Exists(path))
-                return new JObject();
-            try
-            {
-                JObject root = JObject.Parse(File.ReadAllText(path, Encoding.UTF8));
-                JToken stamps = root["Mtime"];
-                return stamps as JObject ?? new JObject();
-            }
-            catch
-            {
-                return new JObject();
             }
         }
 

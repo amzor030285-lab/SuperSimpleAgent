@@ -33,7 +33,9 @@ namespace SuperSimpleAgentCLI.RAG
             if (string.IsNullOrWhiteSpace(query))
                 return result;
 
-            string merged = baseUserPrompt;
+            // Collect every retrieved block first and merge once: MergeIntoPrompt
+            // is not idempotent when chained on its own separator.
+            string blocks = null;
             List<string> sources = new List<string>();
 
             if (fileRag)
@@ -45,8 +47,8 @@ namespace SuperSimpleAgentCLI.RAG
                         index, config, query, config.GetConfigInt("ragMaxResults", 5));
                     if (hits != null && !string.IsNullOrWhiteSpace(hits.FormattedText))
                     {
-                        merged = MergeIntoPrompt(merged, "---Retrieved Context---\n"
-                            + hits.FormattedText + "\n---End Retrieved Context---");
+                        blocks = "---Retrieved Context---\n"
+                            + hits.FormattedText + "\n---End Retrieved Context---";
                         sources.AddRange(hits.FilePaths);
                     }
                 }
@@ -55,11 +57,13 @@ namespace SuperSimpleAgentCLI.RAG
             string pastChats = ChatHistoryRag.TryRetrieve(config, query, excludeSession);
             if (!string.IsNullOrEmpty(pastChats))
             {
-                merged = MergeIntoPrompt(merged, pastChats);
+                blocks = blocks == null ? pastChats : blocks + "\n\n" + pastChats;
                 sources.Add("past chats");
             }
 
-            result.MergedPrompt = merged;
+            result.MergedPrompt = blocks == null
+                ? baseUserPrompt
+                : MergeIntoPrompt(baseUserPrompt, blocks);
             result.UserStatusLine = sources.Count == 0
                 ? null
                 : "[reading " + string.Join(", ", sources) + "]";

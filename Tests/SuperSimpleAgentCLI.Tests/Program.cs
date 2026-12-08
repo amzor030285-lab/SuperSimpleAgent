@@ -2006,12 +2006,28 @@ namespace SuperSimpleAgentCLI.Tests
                     using (CliRunner cli = new CliRunner(exe, ws.Path))
                     {
                         CliRunner.WaitForText(cli, "You:", 20000);
+                        cli.WriteLine("/load my chat");
+                        CliRunner.WaitForText(cli, "Session loaded: my chat", 15000);
                         cli.WriteLine("/rename my chat renamed chat");
                         CliRunner.WaitForText(cli, "Session renamed: renamed chat", 15000);
                         TestAssert.True(File.Exists(Path.Combine(sessionsDir, "renamed chat.json")),
                             "space-containing session name renamed");
                         TestAssert.True(!File.Exists(Path.Combine(sessionsDir, "my chat.json")),
                             "old file is gone");
+                        JObject renamed = JObject.Parse(File.ReadAllText(
+                            Path.Combine(sessionsDir, "renamed chat.json")));
+                        TestAssert.Equal("renamed chat", (string)renamed["Title"],
+                            "rename updates the stored title");
+                        JArray renamedMessages = renamed["Messages"] as JArray;
+                        TestAssert.True(renamedMessages != null && renamedMessages.Count == 1,
+                            "rename keeps the messages");
+                        TestAssert.Equal("hi", (string)renamedMessages[0]["Content"],
+                            "message content is untouched");
+
+                        cli.WriteLine("/save");
+                        CliRunner.WaitForText(cli, "Session saved: renamed chat", 15000);
+                        TestAssert.True(!File.Exists(Path.Combine(sessionsDir, "renamed chat-2.json")),
+                            "unnamed save after a rename updates the renamed session");
                     }
                 }
             });
@@ -5732,11 +5748,24 @@ namespace SuperSimpleAgentCLI.Tests
 
             private void ListenLoop()
             {
+                int transientErrors = 0;
                 while (_running)
                 {
                     HttpListenerContext context;
                     try { context = _listener.GetContext(); }
-                    catch { return; }
+                    catch (Exception ex)
+                    {
+                        // A transient listener error must not silently kill the
+                        // fake embeddings endpoint, nor spin the CPU forever.
+                        if (!_running)
+                            return;
+                        if (++transientErrors > 20)
+                            throw new TestFailureException(
+                                "Fake embeddings endpoint failed repeatedly: " + ex.Message);
+                        Thread.Sleep(50);
+                        continue;
+                    }
+                    transientErrors = 0;
 
                     int count = 1;
                     try
@@ -5753,21 +5782,34 @@ namespace SuperSimpleAgentCLI.Tests
                     catch { }
 
                     Interlocked.Increment(ref _requestCount);
-                    JArray data = new JArray();
-                    for (int i = 0; i < count; i++)
+                    try
                     {
-                        data.Add(new JObject
+                        JArray data = new JArray();
+                        for (int i = 0; i < count; i++)
                         {
-                            ["index"] = i,
-                            ["embedding"] = new JArray(1.0f, 0.0f)
-                        });
+                            data.Add(new JObject
+                            {
+                                ["index"] = i,
+                                ["embedding"] = new JArray(1.0f, 0.0f)
+                            });
+                        }
+                        byte[] bytes = Encoding.UTF8.GetBytes(
+                            new JObject { ["data"] = data }.ToString(Newtonsoft.Json.Formatting.None));
+                        context.Response.ContentType = "application/json";
+                        context.Response.ContentLength64 = bytes.Length;
+                        context.Response.OutputStream.Write(bytes, 0, bytes.Length);
+                        context.Response.Close();
                     }
-                    byte[] bytes = Encoding.UTF8.GetBytes(
-                        new JObject { ["data"] = data }.ToString(Newtonsoft.Json.Formatting.None));
-                    context.Response.ContentType = "application/json";
-                    context.Response.ContentLength64 = bytes.Length;
-                    context.Response.OutputStream.Write(bytes, 0, bytes.Length);
-                    context.Response.Close();
+                    catch
+                    {
+                        // One aborted request must not kill the fake endpoint.
+                    }
+                    finally
+                    {
+                        // Release the connection even when writing the answer
+                        // failed, or the client blocks until its own timeout.
+                        try { context.Response.Abort(); } catch { }
+                    }
                 }
             }
 
@@ -5775,16 +5817,13 @@ namespace SuperSimpleAgentCLI.Tests
             {
                 _running = false;
                 try { _listener.Stop(); } catch { }
+                try { _listener.Close(); } catch { }
                 if (_thread != null && _thread.IsAlive)
                     _thread.Join(2000);
             }
         }
 
-        /// <summary>
-        /// Session shaped like a long agent turn: history, a marked latest prompt,
-        /// then an assistant tool call and a large tool result. The tool run is big
-        /// enough that a tail-only compaction boundary falls past the prompt.
-        /// </summary>
+        /// <summary>Enables history RAG against the fake embeddings endpoint.</summary>
         static void EnableHistoryRag(string dir, string embeddingsBaseUrl)
         {
             File.AppendAllText(Path.Combine(dir, "LLMSettings.ini"),
@@ -5794,6 +5833,11 @@ namespace SuperSimpleAgentCLI.Tests
                 + "embeddingsmodel=test-model\r\n");
         }
 
+        /// <summary>
+        /// Session shaped like a long agent turn: history, a marked latest prompt,
+        /// then an assistant tool call and a large tool result. The tool run is big
+        /// enough that a tail-only compaction boundary falls past the prompt.
+        /// </summary>
         static void WriteCompactionSession(TempWorkspace ws, string name, string marker)
         {
             StringBuilder history = new StringBuilder();

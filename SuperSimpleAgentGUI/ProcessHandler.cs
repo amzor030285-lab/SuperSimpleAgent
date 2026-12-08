@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace SuperSimpleAgentGUI
@@ -13,7 +14,8 @@ namespace SuperSimpleAgentGUI
         Saved,
         Loaded,
         Renamed,
-        Deleted
+        Deleted,
+        Failed
     }
 
     public class ProcessHandler : IDisposable
@@ -23,6 +25,9 @@ namespace SuperSimpleAgentGUI
         private StringBuilder textBuffer = new StringBuilder(); // Buffer for incomplete text
         private readonly StringBuilder sessionLineBuffer = new StringBuilder(); // CLI acknowledgement lines
         private int _expectedSessionNotices; // >0 only after the GUI sent a session command
+        private DateTime _sessionNoticeDeadline; // a command answers within seconds; bound the window
+        private readonly Queue<string> _sessionCommandQueue = new Queue<string>(); // one command per pending answer
+        private Timer _sessionNoticeTimer; // watchdog when the CLI produces no further output
         private bool _streamAtStart = true; // Nothing of the stream has been consumed yet.
         private Regex _promptLinePattern = BuildPromptLinePattern(AppConstants.DefaultAssistantName);
 
@@ -97,8 +102,17 @@ namespace SuperSimpleAgentGUI
                 llmProcess.StartInfo.Arguments = "--no-banners";
                 textBuffer.Clear();
                 streamBuffer.Clear();
-                sessionLineBuffer.Clear();
-                _expectedSessionNotices = 0;
+                lock (sessionLineBuffer)
+                {
+                    sessionLineBuffer.Clear();
+                    _expectedSessionNotices = 0;
+                    _sessionCommandQueue.Clear();
+                }
+                if (_sessionNoticeTimer != null)
+                {
+                    _sessionNoticeTimer.Dispose();
+                    _sessionNoticeTimer = null;
+                }
                 _streamAtStart = true;
                 llmProcess.ErrorDataReceived += OnErrorDataReceived;
                 llmProcess.Start();
@@ -182,17 +196,25 @@ namespace SuperSimpleAgentGUI
         {
             if (llmProcess != null && !llmProcess.HasExited)
             {
+                bool noticeOpened = false;
                 try
                 {
                     // Encode multi-line text as single line: replace newlines with <<NEWLINE>> marker
                     string encodedInput = input.Replace("\r\n", "<<NEWLINE>>").Replace("\n", "<<NEWLINE>>").Replace("\r", "<<NEWLINE>>");
                     if (IsSessionCommand(input))
-                        ExpectSessionNotice();
+                    {
+                        ExpectSessionNotice(input);
+                        noticeOpened = true;
+                    }
                     inputWriter.WriteLine(encodedInput);
                     return true;
                 }
                 catch (Exception ex)
                 {
+                    // Only undo the window this call opened; an ordinary chat
+                    // prompt must not cancel an earlier /save or /load.
+                    if (noticeOpened)
+                        CancelSessionNotice();
                     ErrorOccurred?.Invoke("Error sending input: " + ex.Message);
                     return false;
                 }
@@ -225,13 +247,97 @@ namespace SuperSimpleAgentGUI
         /// CLI's answer. Outside it, model or tool output that merely looks like
         /// such a line must never retarget the current session.
         /// </summary>
-        private void ExpectSessionNotice()
+        private void ExpectSessionNotice(string command)
         {
             lock (sessionLineBuffer)
             {
                 _expectedSessionNotices++;
+                _sessionCommandQueue.Enqueue(CommandName(command));
+                // Bound the window: a command that never answers must not leave
+                // it open forever for later model output to slip into.
+                _sessionNoticeDeadline = DateTime.UtcNow.AddSeconds(60);
                 sessionLineBuffer.Length = 0;
             }
+            if (_sessionNoticeTimer != null)
+                _sessionNoticeTimer.Dispose();
+            _sessionNoticeTimer = new Timer(OnSessionNoticeTimeout, null, 60000, Timeout.Infinite);
+        }
+
+        private void CancelSessionNotice()
+        {
+            bool empty;
+            lock (sessionLineBuffer)
+            {
+                // Remove the entry this call appended, not the queue's head:
+                // the head may belong to an earlier /save still awaiting its
+                // acknowledgement.
+                if (_sessionCommandQueue.Count > 0)
+                {
+                    List<string> remaining = new List<string>(_sessionCommandQueue);
+                    remaining.RemoveAt(remaining.Count - 1);
+                    _sessionCommandQueue.Clear();
+                    foreach (string queued in remaining)
+                        _sessionCommandQueue.Enqueue(queued);
+                    if (_expectedSessionNotices > 0)
+                        _expectedSessionNotices--;
+                }
+                sessionLineBuffer.Length = 0;
+                empty = _sessionCommandQueue.Count == 0 || _expectedSessionNotices <= 0;
+            }
+            if (empty && _sessionNoticeTimer != null)
+            {
+                _sessionNoticeTimer.Dispose();
+                _sessionNoticeTimer = null;
+            }
+        }
+
+        private static string CommandName(string command)
+        {
+            string text = (command ?? string.Empty).Trim();
+            int space = text.IndexOf(' ');
+            return space > 0 ? text.Substring(0, space) : text;
+        }
+
+        /// <summary>
+        /// The CLI may hang or exit right after a command, so no further stdout
+        /// arrives to expire the window. The watchdog closes it anyway.
+        /// </summary>
+        private void OnSessionNoticeTimeout(object state)
+        {
+            bool failed = false;
+            List<string> commands = new List<string>();
+            lock (sessionLineBuffer)
+            {
+                // A previous timer may fire after a newer command opened a new
+                // window: only expire a window whose deadline has really passed.
+                if (_expectedSessionNotices > 0 && DateTime.UtcNow >= _sessionNoticeDeadline)
+                {
+                    _expectedSessionNotices = 0;
+                    sessionLineBuffer.Length = 0;
+                    commands.AddRange(_sessionCommandQueue);
+                    _sessionCommandQueue.Clear();
+                    failed = true;
+                }
+            }
+            if (failed)
+            {
+                // One Failed per pending command; put /load last so its recovery
+                // is the one the GUI acts on.
+                commands.Sort(CompareLoadLast);
+                Action<SessionNoticeKind, string> handler = SessionNoticeReceived;
+                if (handler != null)
+                {
+                    foreach (string queued in commands)
+                        handler(SessionNoticeKind.Failed, queued ?? "");
+                }
+            }
+        }
+
+        private static int CompareLoadLast(string a, string b)
+        {
+            bool aLoad = string.Equals(a, "/load", StringComparison.Ordinal);
+            bool bLoad = string.Equals(b, "/load", StringComparison.Ordinal);
+            return aLoad == bLoad ? 0 : (aLoad ? 1 : -1);
         }
 
         public bool SendReload()
@@ -432,8 +538,11 @@ namespace SuperSimpleAgentGUI
                 return;
             }
 
-            bool approved = ApprovalRequested != null
-                && ApprovalRequested(toolName, arguments, confidence);
+            // Cache the delegate: Dispose() may null the event on the UI thread
+            // while this reader thread is between the check and the call.
+            Func<string, string, string, bool> approvalHandler = ApprovalRequested;
+            bool approved = approvalHandler != null
+                && approvalHandler(toolName, arguments, confidence);
 
             SendApprovalResponse(approved);
         }
@@ -568,51 +677,115 @@ namespace SuperSimpleAgentGUI
                 return;
 
             List<KeyValuePair<SessionNoticeKind, string>> notices = null;
+            bool expired = false;
+            List<string> expiredCommands = new List<string>();
             lock (sessionLineBuffer)
             {
-                if (_expectedSessionNotices <= 0)
+                if (_expectedSessionNotices > 0 && DateTime.UtcNow > _sessionNoticeDeadline)
+                {
+                    _expectedSessionNotices = 0;
+                    sessionLineBuffer.Length = 0;
+                    expiredCommands.AddRange(_sessionCommandQueue);
+                    _sessionCommandQueue.Clear();
+                    expired = true;
+                }
+                if (_expectedSessionNotices > 0)
+                {
+                    sessionLineBuffer.Append(text);
+                    string buffered = sessionLineBuffer.ToString();
+                    int consumed = 0;
+                    while (true)
+                    {
+                        int newline = buffered.IndexOf('\n', consumed);
+                        if (newline < 0)
+                            break;
+
+                        string line = buffered.Substring(consumed, newline - consumed).Trim();
+                        consumed = newline + 1;
+
+                        SessionNoticeKind kind;
+                        string name;
+                        string command = _sessionCommandQueue.Count > 0
+                            ? _sessionCommandQueue.Peek() : null;
+                        bool parsed = TryParseSessionNotice(line, out kind, out name);
+                        if (!parsed && command != null && IsSessionCommandError(line, command))
+                        {
+                            // A failed command answers with its own error or
+                            // usage line instead of a "Session ..." line.
+                            kind = SessionNoticeKind.Failed;
+                            name = command;
+                            parsed = true;
+                        }
+                        if (!parsed)
+                            continue;
+
+                        if (_sessionCommandQueue.Count > 0)
+                            _sessionCommandQueue.Dequeue();
+                        _expectedSessionNotices--;
+                        if (notices == null)
+                            notices = new List<KeyValuePair<SessionNoticeKind, string>>();
+                        notices.Add(new KeyValuePair<SessionNoticeKind, string>(kind, name));
+                        if (_expectedSessionNotices <= 0)
+                        {
+                            consumed = buffered.Length;
+                            break;
+                        }
+                    }
+
+                    if (consumed > 0)
+                        sessionLineBuffer.Remove(0, consumed);
+                }
+                else if (!expired)
                 {
                     sessionLineBuffer.Length = 0;
-                    return;
                 }
+            }
 
-                sessionLineBuffer.Append(text);
-                string buffered = sessionLineBuffer.ToString();
-                int consumed = 0;
-                while (true)
-                {
-                    int newline = buffered.IndexOf('\n', consumed);
-                    if (newline < 0)
-                        break;
-
-                    string line = buffered.Substring(consumed, newline - consumed).Trim();
-                    consumed = newline + 1;
-
-                    SessionNoticeKind kind;
-                    string name;
-                    if (!TryParseSessionNotice(line, out kind, out name))
-                        continue;
-
-                    _expectedSessionNotices--;
-                    if (notices == null)
-                        notices = new List<KeyValuePair<SessionNoticeKind, string>>();
-                    notices.Add(new KeyValuePair<SessionNoticeKind, string>(kind, name));
-                    if (_expectedSessionNotices <= 0)
-                    {
-                        consumed = buffered.Length;
-                        break;
-                    }
-                }
-
-                if (consumed > 0)
-                    sessionLineBuffer.Remove(0, consumed);
+            if (expired)
+            {
+                // Let the window's owner recover: a silent expiry would leave
+                // the pending switch set and swallow the next real notice.
+                if (notices == null)
+                    notices = new List<KeyValuePair<SessionNoticeKind, string>>();
+                expiredCommands.Sort(CompareLoadLast);
+                foreach (string queued in expiredCommands)
+                    notices.Add(new KeyValuePair<SessionNoticeKind, string>(
+                        SessionNoticeKind.Failed, queued ?? ""));
             }
 
             if (notices != null)
             {
-                foreach (KeyValuePair<SessionNoticeKind, string> notice in notices)
-                    SessionNoticeReceived?.Invoke(notice.Key, notice.Value);
+                // The event can be nulled by Dispose on the UI thread while this
+                // reader thread is between the check and the call.
+                Action<SessionNoticeKind, string> handler = SessionNoticeReceived;
+                if (handler != null)
+                {
+                    foreach (KeyValuePair<SessionNoticeKind, string> notice in notices)
+                        handler(notice.Key, notice.Value);
+                }
             }
+        }
+
+        /// <summary>
+        /// The error/usage lines the CLI prints for a failed /save, /load,
+        /// /rename or /delete. Deliberately narrow: an unrelated "Error: ..."
+        /// from the model must not close the notice window.
+        /// </summary>
+        private static bool IsSessionCommandError(string line, string command)
+        {
+            // Only the error of the command this window belongs to may close it:
+            // an assistant reply echoing a usage line must not.
+            if (command == "/save")
+                return line.StartsWith("Error: could not save session", StringComparison.Ordinal);
+            if (command == "/load")
+                return line.StartsWith("Error: session not found", StringComparison.Ordinal)
+                    || line.StartsWith("Error: could not read session", StringComparison.Ordinal);
+            if (command == "/delete")
+                return line.StartsWith("Error: no session named", StringComparison.Ordinal);
+            if (command == "/rename")
+                return line.StartsWith("Error: rename failed", StringComparison.Ordinal)
+                    || line.StartsWith("Usage: /rename", StringComparison.Ordinal);
+            return false;
         }
 
         private static bool TryParseSessionNotice(string line, out SessionNoticeKind kind, out string name)
@@ -628,8 +801,10 @@ namespace SuperSimpleAgentGUI
             {
                 kind = SessionNoticeKind.Loaded;
                 name = line.Substring(16).Trim();
-                int suffix = name.IndexOf(" (", StringComparison.Ordinal);
-                if (suffix > 0)
+                // "name (N messages)." - cut the counter, but a session name may
+                // itself contain " (" , so only the final counter-shaped suffix.
+                int suffix = name.LastIndexOf(" (", StringComparison.Ordinal);
+                if (suffix > 0 && name.EndsWith(" messages).", StringComparison.Ordinal))
                     name = name.Substring(0, suffix).Trim();
             }
             else if (line.StartsWith("Session renamed: ", StringComparison.Ordinal))
@@ -660,6 +835,16 @@ namespace SuperSimpleAgentGUI
 
             disposed = true;
             DisposeStatusPipeClient();
+            lock (sessionLineBuffer)
+            {
+                _sessionCommandQueue.Clear();
+                _expectedSessionNotices = 0;
+            }
+            if (_sessionNoticeTimer != null)
+            {
+                _sessionNoticeTimer.Dispose();
+                _sessionNoticeTimer = null;
+            }
             if (inputWriter != null)
             {
                 inputWriter.Dispose();

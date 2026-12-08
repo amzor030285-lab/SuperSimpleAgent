@@ -875,9 +875,10 @@ public class LLMClient
     /// <summary>
     /// Last-resort pass: while the conversation still exceeds the critical threshold,
     /// truncate the single biggest message content to ~60% of the window so the outgoing
-    /// request fits. Guarantees the turn continues even when one message alone is larger
-    /// than the context window. The newest user prompt is never the one we shrink: the
-    /// model must answer what was actually typed, not a clipped version of it.
+    /// request fits. The newest user prompt is never the one we shrink: the model must
+    /// answer what was actually typed, not a clipped version of it. If that prompt
+    /// alone is oversized, the request is sent as-is and the server's overflow error
+    /// triggers the hard retry path (CapOversizedMessages) instead.
     /// </summary>
     private void TruncateToFit(List<ChatMessage> conversation, int contextWindowSize)
     {

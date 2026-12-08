@@ -373,6 +373,9 @@ namespace SuperSimpleAgentCLI
             // The chat that is open right now: history RAG must never retrieve it
             // as a "past" chat, whichever file it was saved under.
             string activeSessionName = SessionStore.SanitizeName(sessionTarget);
+            // Only a rename of the active chat makes the next unnamed /save
+            // update that same file instead of creating a -2 copy.
+            bool renamedActiveSession = false;
 
             bool showBanners = true;
 
@@ -477,7 +480,10 @@ namespace SuperSimpleAgentCLI
 
                 // Combine all prompt parts into a single string separated by spaces
                 string textPrompt = string.Join(" ", promptParts.ToArray());
-                sessionTitle = SessionStore.MakeTitle(textPrompt);
+                // Keep the title restored from the session file: the prompt is a
+                // message in that chat, not a new chat title.
+                if (string.IsNullOrEmpty(sessionTitle))
+                    sessionTitle = SessionStore.MakeTitle(textPrompt);
 
                 bool runNonInteractive = promptParts.Count > 0 || base64Image != null || outputOnly;
                 if (runNonInteractive)
@@ -573,6 +579,7 @@ namespace SuperSimpleAgentCLI
                     sessionTitle = null;
                     // The cleared chat is no longer any saved session.
                     activeSessionName = null;
+                    renamedActiveSession = false;
                     // Also wipe the auto-saved last session on disk, otherwise
                     // the next startup (or a restarted GUI CLI process) would
                     // restore the conversation the user just cleared.
@@ -739,9 +746,12 @@ namespace SuperSimpleAgentCLI
                     {
                         // Two chats can open with the same line: never overwrite
                         // an earlier save, give the newer one a numeric suffix.
+                        // The active chat's own file is the one being updated.
                         string baseName = name;
                         int suffix = 2;
-                        while (File.Exists(Path.Combine(sessionsDir, name + ".json")))
+                        while (File.Exists(Path.Combine(sessionsDir, name + ".json"))
+                            && !(renamedActiveSession && string.Equals(
+                                name, activeSessionName, StringComparison.OrdinalIgnoreCase)))
                             name = baseName + "-" + suffix++;
                     }
 
@@ -749,6 +759,7 @@ namespace SuperSimpleAgentCLI
                     if (SessionStore.Save(sessionsDir, name, conversation, sessionTitle, out fullPath))
                     {
                         activeSessionName = name;
+                        renamedActiveSession = false;
                         ChatOutput.WriteLine("Session saved: " + name);
                     }
                     else
@@ -781,6 +792,7 @@ namespace SuperSimpleAgentCLI
                     conversation.AddRange(loaded);
                     sessionTitle = loadedTitle;
                     activeSessionName = sessionName;
+                    renamedActiveSession = false;
                     ChatOutput.WriteLine("Session loaded: " + sessionName + " (" + loaded.Count + " messages).");
                     client.PublishStatusTokens(
                         LLMClient.GetConversationCharacterCount(conversation) + client.GetBaseCharacterOverhead());
@@ -854,13 +866,28 @@ namespace SuperSimpleAgentCLI
                     string error = SessionStore.Rename(sessionsDir, oldName, newName);
                     if (error == null)
                     {
-                        if (string.Equals(activeSessionName, SessionStore.SanitizeName(oldName),
+                        string sanitizedNew = SessionStore.SanitizeName(newName);
+                        string sanitizedOld = SessionStore.SanitizeName(oldName);
+                        bool renamedActive = string.Equals(
+                            activeSessionName, sanitizedOld, StringComparison.OrdinalIgnoreCase);
+                        // The mirror follows sessionTarget even after /load or
+                        // /clear, so retarget it whenever it pointed at this file.
+                        if (explicitSession && string.Equals(
+                            SessionStore.SanitizeName(sessionTarget), sanitizedOld,
                             StringComparison.OrdinalIgnoreCase))
-                            activeSessionName = SessionStore.SanitizeName(newName);
-                        ChatOutput.WriteLine("Session renamed: " + SessionStore.SanitizeName(newName));
+                            sessionTarget = sanitizedNew;
+                        if (renamedActive)
+                        {
+                            // The next /save writes sessionTitle back into the
+                            // file: keep it in step with the renamed active chat.
+                            activeSessionName = sanitizedNew;
+                            sessionTitle = sanitizedNew;
+                            renamedActiveSession = true;
+                        }
+                        ChatOutput.WriteLine("Session renamed: " + sanitizedNew);
                     }
                     else
-                        ChatOutput.WriteLine("Error: " + error);
+                        ChatOutput.WriteLine("Error: rename failed: " + error);
                     ChatOutput.MarkSeparated();
                     continue;
                 }

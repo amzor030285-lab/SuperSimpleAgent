@@ -261,9 +261,9 @@ public static class SessionStore
             if (string.IsNullOrEmpty(title))
             {
                 // The typed T is a concrete struct/class, not JObject, so derive
-                // the legacy title from the raw JSON instead of the typed list.
-                JObject root = JObject.Parse(json);
-                title = TitleFromRawMessages(root["Messages"] as JArray);
+                // the legacy title from the raw JSON. This never fails the load:
+                // a cosmetic title must not discard the messages.
+                title = TitleFromRawJson(json);
             }
             return true;
         }
@@ -403,6 +403,48 @@ public static class SessionStore
             if (File.Exists(newPath))
                 return "A session with that name already exists.";
             File.Move(oldPath, newPath);
+
+            // The sidebar and the window title prefer the stored Title, so a
+            // rename that left it untouched would look like it did nothing.
+            // DateParseHandling.None keeps date-like message text byte-identical,
+            // and the temp file + replace keeps the session intact on a crash.
+            try
+            {
+                string json = File.ReadAllText(newPath, Encoding.UTF8);
+                JObject root;
+                using (JsonTextReader reader = new JsonTextReader(new StringReader(json))
+                {
+                    DateParseHandling = DateParseHandling.None
+                })
+                {
+                    root = JObject.Load(reader);
+                }
+                root["Title"] = SanitizeName(newName);
+                string tempPath = newPath + ".tmp";
+                try
+                {
+                    File.WriteAllText(tempPath, root.ToString(Formatting.Indented), Encoding.UTF8);
+                    try
+                    {
+                        File.Replace(tempPath, newPath, null);
+                    }
+                    catch
+                    {
+                        // Never rewrite in place: a failure mid-copy would truncate
+                        // the session file over a cosmetic title update.
+                    }
+                }
+                finally
+                {
+                    // A failed write or replace must not leave an orphan .tmp in
+                    // the sessions folder (List/Delete/RAG only look at *.json).
+                    if (File.Exists(tempPath))
+                    {
+                        try { File.Delete(tempPath); } catch { }
+                    }
+                }
+            }
+            catch { }
             return null;
         }
         catch (Exception ex)

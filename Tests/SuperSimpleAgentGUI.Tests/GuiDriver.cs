@@ -428,9 +428,31 @@ namespace SuperSimpleAgentGUI.Tests
         {
             if (_window == null)
                 return true;
-            AutomationElement element = _window.FindFirst(TreeScope.Descendants,
-                new PropertyCondition(AutomationElement.AutomationIdProperty, automationId));
+            // Hot caches the element between polls; a raw descendant walk on
+            // every 50 ms would compete with the UI thread being waited on.
+            AutomationElement element = Hot(automationId);
             return element == null || element.Current.IsOffscreen;
+        }
+
+        /// <summary>
+        /// Polls until the element reaches the expected visibility. An Invoke on a
+        /// button only queues its handler, so reading the state once right after a
+        /// click races the UI thread.
+        /// </summary>
+        public void WaitForMainElementOffscreen(string automationId, bool offscreen, int timeoutMs)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                // Require a real element: a missing control is not evidence that
+                // the sidebar was hidden.
+                AutomationElement element = Hot(automationId);
+                if (element != null && element.Current.IsOffscreen == offscreen)
+                    return;
+                Thread.Sleep(50);
+            }
+            throw new TestFailureException(automationId + " did not become "
+                + (offscreen ? "hidden" : "visible") + " within " + timeoutMs + " ms");
         }
 
         /// <summary>Accessible name (label) of the n-th button in the main window by automation id.</summary>
