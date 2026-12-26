@@ -1577,6 +1577,89 @@ namespace SuperSimpleAgentGUI.Tests
                 }
             });
 
+            TestRunner.Run("gui.auto_review_box_survives_a_restart", () =>
+            {
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageGuiWorkspace())
+                {
+                    WriteGuiIni(ws.Path, server.BaseUrl);
+                    string iniPath = Path.Combine(ws.Path, "LLMSettings.ini");
+                    // Non-default advanced values: saving Options must carry
+                    // them through, not reset them to defaults.
+                    File.AppendAllText(iniPath,
+                        "autoreviewtools=run_shell_command,run_python_script\r\n" +
+                        "autoreviewtimeoutms=12345\r\n" +
+                        "autoreviewmaxdenials=2\r\n" +
+                        "autoreviewmodel=reviewer-model\r\n", Encoding.UTF8);
+
+                    // The exec auto-reviewer is an auto-mode safety layer, so
+                    // its toggle must reach the INI the CLI reads. A box that
+                    // only worked for the session it was ticked in would
+                    // silently leave the layer off.
+                    using (GuiDriver gui = new GuiDriver(ws.Path))
+                    {
+                        gui.WaitUntilReady(30000);
+
+                        // On for a fresh config: the initial writer enables it
+                        // for new installs.
+                        gui.ClickMainButton("optionsButton");
+                        gui.SelectListItemInWindow("Options", "CategoryListBox", "System", 10000);
+                        TestAssert.True(
+                            gui.GetCheckBoxStateInWindow("Options", "AutoReviewEnabledCheckBox", 10000),
+                            "checked on a fresh config");
+                        gui.ClickButtonInWindow("Options", "optionsCancelButton", 10000);
+                        gui.WaitForDialogClosed("Options", 10000);
+
+                        gui.ClickMainButton("optionsButton");
+                        gui.SelectListItemInWindow("Options", "CategoryListBox", "System", 10000);
+                        gui.SetCheckBoxInWindow("Options", "AutoReviewEnabledCheckBox", false, 10000);
+                        gui.ClickButtonInWindow("Options", "optionsOkButton", 10000);
+                        gui.WaitForDialogClosed("Options", 10000);
+                        TestAssert.Equal("0", new ConfigHandler(iniPath).GetConfigValue("autoreviewenabled"),
+                            "saved as disabled");
+                        TestAssert.Equal("run_shell_command,run_python_script",
+                            new ConfigHandler(iniPath).GetConfigValue("autoreviewtools"),
+                            "autoreviewtools carried through Options save");
+                        TestAssert.Equal("12345",
+                            new ConfigHandler(iniPath).GetConfigValue("autoreviewtimeoutms"),
+                            "autoreviewtimeoutms carried through Options save");
+                        TestAssert.Equal("2",
+                            new ConfigHandler(iniPath).GetConfigValue("autoreviewmaxdenials"),
+                            "autoreviewmaxdenials carried through Options save");
+                        TestAssert.Equal("reviewer-model",
+                            new ConfigHandler(iniPath).GetConfigValue("autoreviewmodel"),
+                            "autoreviewmodel carried through Options save");
+                    }
+
+                    // And it is still unticked when the app is started again.
+                    using (GuiDriver gui = new GuiDriver(ws.Path))
+                    {
+                        gui.WaitUntilReady(30000);
+                        gui.ClickMainButton("optionsButton");
+                        gui.SelectListItemInWindow("Options", "CategoryListBox", "System", 10000);
+                        TestAssert.True(
+                            !gui.GetCheckBoxStateInWindow("Options", "AutoReviewEnabledCheckBox", 10000),
+                            "still unticked after a restart");
+                        gui.ClickButtonInWindow("Options", "optionsCancelButton", 10000);
+                        gui.WaitForDialogClosed("Options", 10000);
+                    }
+
+                    // Ticking it back on has to be saved too.
+                    using (GuiDriver gui = new GuiDriver(ws.Path))
+                    {
+                        gui.WaitUntilReady(30000);
+                        gui.ClickMainButton("optionsButton");
+                        gui.SelectListItemInWindow("Options", "CategoryListBox", "System", 10000);
+                        gui.SetCheckBoxInWindow("Options", "AutoReviewEnabledCheckBox", true, 10000);
+                        gui.ClickButtonInWindow("Options", "optionsOkButton", 10000);
+                        gui.WaitForDialogClosed("Options", 10000);
+                    }
+
+                    TestAssert.Equal("1", new ConfigHandler(iniPath).GetConfigValue("autoreviewenabled"),
+                        "saved as enabled again");
+                }
+            });
+
             TestRunner.Run("gui.workspace_page_survives_a_restart", () =>
             {
                 using (FakeOpenAiServer server = new FakeOpenAiServer())

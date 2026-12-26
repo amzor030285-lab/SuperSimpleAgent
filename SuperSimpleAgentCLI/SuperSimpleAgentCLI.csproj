@@ -48,6 +48,7 @@
     <Compile Include="ConsecutiveToolFailures.cs" />
     <Compile Include="ImageEncoder.cs" />
     <Compile Include="JevDecisionClient.cs" />
+    <Compile Include="ExecReviewerClient.cs" />
     <Compile Include="CurlClient.cs" />
     <Compile Include="LLMClient.cs" />
     <Compile Include="SseStreamParser.cs" />
@@ -107,6 +108,9 @@
     </Compile>
     <Compile Include="..\Shared\CommandGuard.cs">
       <Link>Shared\CommandGuard.cs</Link>
+    </Compile>
+    <Compile Include="..\Shared\ExecBinding.cs">
+      <Link>Shared\ExecBinding.cs</Link>
     </Compile>
     <Compile Include="..\Shared\SessionStore.cs">
       <Link>Shared\SessionStore.cs</Link>

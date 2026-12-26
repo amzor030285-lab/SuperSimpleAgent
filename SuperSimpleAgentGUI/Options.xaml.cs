@@ -58,6 +58,8 @@ namespace SuperSimpleAgentGUI
         private bool _jevScreenConfig;
         private bool _jevScreenAuto;
         private int _jevRetryLimit = 3;
+        // Exec auto-reviewer (keys stay in the [Tools] INI section)
+        private bool _autoReviewEnabled;
         private readonly ProcessHandler _processHandler;
         /// <summary>Theme currently persisted in colors.ini; restored if the dialog is cancelled.</summary>
         private string _savedTheme;
@@ -372,6 +374,17 @@ namespace SuperSimpleAgentGUI
                 _jevRetryLimit = value < 0 ? 0 : value;
                 OnPropertyChanged(nameof(JevRetryLimit));
             }
+        }
+
+        /// <summary>
+        /// Exec auto-reviewer in auto mode: the main model judges shell
+        /// commands in the context of the user's goal (default off for
+        /// existing installs; new installs write autoreviewenabled=1).
+        /// </summary>
+        public bool AutoReviewEnabled
+        {
+            get { return _autoReviewEnabled; }
+            set { _autoReviewEnabled = value; OnPropertyChanged(nameof(AutoReviewEnabled)); }
         }
 
         public Options(ProcessHandler processHandler)
@@ -911,6 +924,7 @@ namespace SuperSimpleAgentGUI
             JevScreenConfig = config.GetConfigBool("jevscreenconfig", true);
             JevScreenAuto = config.GetConfigBool("jevscreenauto", true);
             JevRetryLimit = config.GetConfigInt("jevretrylimit", 3);
+            AutoReviewEnabled = config.GetConfigBool("autoreviewenabled", false);
 
             ApiKeyPasswordBox.Password = ApiKey;
             EmbeddingsApiKeyPasswordBox.Password = EmbeddingsApiKey;
@@ -1116,6 +1130,16 @@ namespace SuperSimpleAgentGUI
                 "jevscreenconfig=" + (JevScreenConfig ? "1" : "0"),
                 "jevscreenauto=" + (JevScreenAuto ? "1" : "0"),
                 "jevretrylimit=" + JevRetryLimit,
+                // The exec auto-reviewer is edited on the System page, but
+                // its keys are read by the CLI from the [Tools] section.
+                // The remaining autoreview* keys have no UI control yet;
+                // carry the current INI values through so saving Options
+                // does not silently reset them.
+                "autoreviewenabled=" + (AutoReviewEnabled ? "1" : "0"),
+                "autoreviewtools=" + App.Config.GetConfigValue("autoreviewtools", "run_shell_command"),
+                "autoreviewtimeoutms=" + App.Config.GetConfigInt("autoreviewtimeoutms", 30000),
+                "autoreviewmaxdenials=" + App.Config.GetConfigInt("autoreviewmaxdenials", 3),
+                "autoreviewmodel=" + App.Config.GetConfigValue("autoreviewmodel"),
             };
 
             foreach (var kvp in _toolTimeoutControls)

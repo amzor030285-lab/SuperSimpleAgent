@@ -816,6 +816,19 @@ public sealed class FakeOpenAiServer : IDisposable
     public string FixedReply { get; set; }
 
     /// <summary>
+    /// When set, non-streaming chat requests (<c>"stream":false</c>, i.e.
+    /// the exec auto-reviewer's call) are answered with this JSON body
+    /// instead of an SSE stream. Null = all chat requests stream as usual.
+    /// </summary>
+    public string ReviewerResponseBody { get; set; }
+
+    /// <summary>
+    /// Delay before answering a non-streaming (reviewer) request, ms.
+    /// 0 = answer immediately. Used to exercise reviewer timeouts.
+    /// </summary>
+    public int ReviewerDelayMs { get; set; }
+
+    /// <summary>
     /// Delay between SSE content chunks (~20–40ms ≈ LLM-ish token cadence).
     /// 0 = still stream + flush each chunk, but with no sleep.
     /// </summary>
@@ -1002,6 +1015,24 @@ public sealed class FakeOpenAiServer : IDisposable
         {
             // Only chat turns are recorded: the model-list probe is not a prompt.
             ReceivedBodies.Add(body);
+            bool nonStreaming = false;
+            try
+            {
+                JToken streamToken = JObject.Parse(body)["stream"];
+                nonStreaming = streamToken != null && streamToken.Type == JTokenType.Boolean
+                    && !(bool)streamToken;
+            }
+            catch { }
+            if (nonStreaming)
+            {
+                if (ReviewerDelayMs > 0)
+                    Thread.Sleep(ReviewerDelayMs);
+                if (ReviewerResponseBody != null)
+                {
+                    WriteJson(ctx, 200, ReviewerResponseBody);
+                    return;
+                }
+            }
             WriteSseChat(ctx);
             return;
         }

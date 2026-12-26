@@ -44,6 +44,9 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="..\..\Shared\ExecBinding.cs">
+      <Link>Shared\ExecBinding.cs</Link>
+    </Compile>
     <Compile Include="..\ToolHelper.cs" />
     <Compile Include="..\ConsoleOutputDecoder.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />

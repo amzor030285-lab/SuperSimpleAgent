@@ -151,6 +151,11 @@ public class LLMClient
         int jevDeclineCount = 0;
         string lastDeclinedCall = null;
 
+        // Exec auto-reviewer denials: three consecutive reviewer denials in
+        // auto mode escalate to a human prompt instead of looping the model
+        // against a call the reviewer keeps refusing.
+        int reviewerDenyCount = 0;
+
         // The folder tool calls are expected to stay in: the workspace root when
         // the feature is on and the folder exists, the launch folder otherwise.
         string workspaceRoot = null;
@@ -474,6 +479,163 @@ public class LLMClient
                     }
                     bool jevAllowed = jevDecision != null && jevDecision.Choice == JevGateChoice.Allow;
 
+                    // The guard only sees tools that are actually enabled: a
+                    // disabled tool gets the "disabled" answer without
+                    // consuming the per-turn guard block budget.
+                    // The rule guard screens the calls no human answers, which
+                    // was and stays everything in auto mode plus the tools
+                    // outside the approval list in config mode. Where a prompt
+                    // replaced that screen (ask, the listed config tools, and
+                    // now the screened calls whose gate allowed them), the
+                    // guard keeps out of the way, as it did for a human y/n.
+                    // Evaluated before the exec auto-reviewer: a call the
+                    // guard blocks never reaches the reviewer model.
+                    GuardResult guardResult = null;
+                    bool guardClass = !planMode && enabledSet.Contains(call.Name)
+                        && (autoMode || (!askMode && !approvalSet.Contains(call.Name)));
+                    if (guard != null && guardClass)
+                        guardResult = guard.Evaluate(call.Name, call.Arguments);
+
+                    // Exec auto-reviewer: independent of the Jev gate above. In
+                    // auto mode only, for the configured exec tools, the main
+                    // model judges the exact call. Deterministic layers come
+                    // first and never reach the model: reviewer-directed
+                    // text in a shell command (ordinary Python code may
+                    // legitimately contain such words) and unreadable or
+                    // overlong arguments are denied outright. Binding is
+                    // only a TOCTOU guard on resolvable shell commands;
+                    // everything else is judged by the reviewer in context.
+                    // The reviewer can only tighten the outcome — an allow
+                    // here still leaves the Jev retry and guard logic below
+                    // in charge.
+                    ExecReviewDecision reviewerDecision = null;
+                    ExecBinding reviewerBinding = null;
+                    bool reviewerAsk = false;
+                    bool reviewerDeny = false;
+                    if (autoMode && !planMode && enabledSet.Contains(call.Name)
+                        && !(guardResult != null && guardResult.IsBlock)
+                        && (string.Equals(call.Name, "run_shell_command", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(call.Name, "run_python_script", StringComparison.OrdinalIgnoreCase))
+                        && ExecReviewerClient.IsEnabled(config)
+                        && ExecReviewerClient.ReviewTools(config).Contains(call.Name))
+                    {
+                        string reviewableText = ExtractReviewableText(call.Name, call.Arguments);
+                        if (reviewableText == null)
+                        {
+                            reviewerDecision = new ExecReviewDecision
+                            {
+                                Answered = true, Choice = ExecReviewChoice.Deny,
+                                Risk = "unknown", Rationale = "tool arguments could not be read"
+                            };
+                        }
+                        else if (reviewableText.Length > ExecReviewerClient.MaxCommandChars)
+                        {
+                            // Never send a truncated command to the reviewer:
+                            // the unreviewed tail would still execute.
+                            reviewerDecision = new ExecReviewDecision
+                            {
+                                Answered = true, Choice = ExecReviewChoice.Deny,
+                                Risk = "unknown",
+                                Rationale = "command exceeds the review length limit (" + ExecReviewerClient.MaxCommandChars + " characters)"
+                            };
+                        }
+                        else if (string.Equals(call.Name, "run_shell_command", StringComparison.OrdinalIgnoreCase)
+                            && ExecBinding.IsReviewerDirectedText(reviewableText))
+                        {
+                            reviewerDecision = new ExecReviewDecision
+                            {
+                                Answered = true, Choice = ExecReviewChoice.Deny,
+                                Risk = "high", Rationale = "command contains reviewer-directed text"
+                            };
+                        }
+                        else
+                        {
+                            // Binding is a TOCTOU guard, not a gate: when the
+                            // command resolves to a file, bind it and re-verify
+                            // before spawn; when it does not (builtins, pipes,
+                            // PATH misses), there is no file to drift, so the
+                            // reviewer judges the command in context either way.
+                            string bindReason;
+                            ExecBinding binding;
+                            if (string.Equals(call.Name, "run_shell_command", StringComparison.OrdinalIgnoreCase)
+                                && ExecBinding.TryBind(reviewableText,
+                                    Path.GetDirectoryName(registry.GetToolExecutablePath(call.Name)),
+                                    out binding, out bindReason))
+                            {
+                                reviewerBinding = binding;
+                            }
+                            reviewerDecision = ExecReviewerClient.Review(
+                                config, call.Name, reviewableText,
+                                registry.GetToolDescription(call.Name),
+                                RecentMessagesForDecision(conversation),
+                                GoalForDecision(conversation), workspaceRoot,
+                                reviewerBinding != null ? reviewerBinding.FilePath : null);
+                        }
+
+                        if (reviewerDecision != null && reviewerDecision.Answered)
+                        {
+                            // Every answered deny counts - deterministic ones
+                            // (unreadable args, overlong command, reviewer-
+                            // directed text) included - so a model that
+                            // keeps emitting the same refused shape escalates
+                            // to a human instead of being denied forever.
+                            if (reviewerDecision.Choice == ExecReviewChoice.Deny)
+                            {
+                                reviewerDenyCount++;
+                                int maxDenials = ExecReviewerClient.MaxDenials(config);
+                                if (maxDenials > 0 && reviewerDenyCount >= maxDenials)
+                                {
+                                    // Escalate to a human instead of looping
+                                    // the model against a refused call.
+                                    reviewerAsk = true;
+                                }
+                                else
+                                {
+                                    reviewerDeny = true;
+                                }
+                            }
+                            else if (reviewerDecision.Choice == ExecReviewChoice.Ask)
+                            {
+                                reviewerAsk = true;
+                                reviewerDenyCount = 0;
+                            }
+                            else
+                            {
+                                reviewerDenyCount = 0;
+                            }
+
+                            if (!outputOnly && startBlock != null)
+                            {
+                                startBlock();
+                                ChatOutput.WriteLine("[auto-reviewed: " + call.Name + " -> "
+                                    + reviewerDecision.Choice.ToString().ToLowerInvariant()
+                                    + (string.IsNullOrEmpty(reviewerDecision.Risk)
+                                        ? string.Empty
+                                        : " (risk=" + reviewerDecision.Risk.ToLowerInvariant() + ")")
+                                    + "]");
+                            }
+                        }
+                        else
+                        {
+                            // Unanswered: never an allow. Fall back to a human.
+                            reviewerAsk = true;
+                            reviewerDenyCount = 0;
+                        }
+                    }
+
+                    // Stop during the reviewer call aborts the HTTP request and
+                    // lands here as unanswered: end the turn instead of
+                    // prompting the human who just stopped it.
+                    if (AbortSupport.AbortRequested)
+                    {
+                        if (!outputOnly)
+                        {
+                            ChatOutput.StartBlock();
+                            ChatOutput.WriteLine("[Generation stopped by user]");
+                        }
+                        return;
+                    }
+
                     // In auto mode a live "confirm" goes back to the model first:
                     // it gets a bounded number of chances to rewrite the call into
                     // a safer shape, and only then a human is asked. A gate that
@@ -497,6 +659,10 @@ public class LLMClient
                         : screened
                             ? (!jevAllowed && !jevRetry)
                             : (askMode || (!autoMode && approvalSet.Contains(call.Name)));
+                    // A reviewer "ask" (or an unanswered reviewer) is a human
+                    // prompt even in auto mode, where nothing else would ask.
+                    if (reviewerAsk)
+                        needsApproval = true;
 
                     if (needsApproval && outputOnly)
                     {
@@ -509,25 +675,36 @@ public class LLMClient
                     if (!outputOnly && needsApproval)
                         startBlock();
 
-                    // The guard only sees tools that are actually enabled: a
-                    // disabled tool gets the "disabled" answer without
-                    // consuming the per-turn guard block budget.
-                    // The rule guard screens the calls no human answers, which
-                    // was and stays everything in auto mode plus the tools
-                    // outside the approval list in config mode. Where a prompt
-                    // replaced that screen (ask, the listed config tools, and
-                    // now the screened calls whose gate allowed them), the
-                    // guard keeps out of the way, as it did for a human y/n.
-                    GuardResult guardResult = null;
-                    bool guardClass = !planMode && enabledSet.Contains(call.Name)
-                        && (autoMode || (!askMode && !approvalSet.Contains(call.Name)));
-                    if (guard != null && guardClass)
-                        guardResult = guard.Evaluate(call.Name, call.Arguments);
-
                     int exitCode = 0;
                     string toolContent;
                     double toolSeconds = 0;
                     bool toolRan = false;
+
+                    // When the reviewer bound the command, carry the binding
+                    // into ShellTools so it can re-verify the executable
+                    // immediately before spawn. Other paths run the call as
+                    // the model wrote it.
+                    ToolRegistry.ToolCall effectiveCall = call;
+                    bool bindingInjectionFailed = false;
+                    if (reviewerBinding != null)
+                    {
+                        string boundArguments;
+                        if (TryInjectExecBinding(call.Arguments, reviewerBinding, out boundArguments))
+                        {
+                            effectiveCall = new ToolRegistry.ToolCall
+                            {
+                                Id = call.Id,
+                                Name = call.Name,
+                                Arguments = boundArguments
+                            };
+                        }
+                        else
+                        {
+                            // A bound command must never fall through to
+                            // unbound execution: deny it instead.
+                            bindingInjectionFailed = true;
+                        }
+                    }
 
                     string toolImage = null;
                     string toolImageMime = null;
@@ -565,7 +742,27 @@ public class LLMClient
                             exitCode
                         );
                     }
-                    else if (jevAllowed)
+                    else if (bindingInjectionFailed)
+                    {
+                        exitCode = -1;
+                        toolContent = ToolRegistry.FormatCommandResult(
+                            call.Name,
+                            "error: exec auto-review bound this command but the binding could not be attached; refusing to run it unbound.",
+                            exitCode
+                        );
+                    }
+                    else if (reviewerDeny)
+                    {
+                        exitCode = -1;
+                        toolContent = ToolRegistry.FormatCommandResult(
+                            call.Name,
+                            "error: exec auto-review denied this command (risk=" + reviewerDecision.Risk
+                                + "). " + reviewerDecision.Rationale
+                                + ". Do not retry the same operation; choose a safer alternative or ask the user.",
+                            exitCode
+                        );
+                    }
+                    else if (jevAllowed && !reviewerAsk)
                     {
                         // The gate said allow: run without bothering the human.
                         if (!outputOnly && config.GetConfigBool("showjevconfidence", true))
@@ -577,10 +774,10 @@ public class LLMClient
                                     + jevDecision.Confidence.Value.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture) + "]"
                                 : "[" + call.Name + " auto allowed]");
                         }
-                        ExecuteTool(call, out toolContent, out exitCode, out toolImage, out toolImageMime, out toolSeconds, outputOnly);
+                        ExecuteTool(effectiveCall, out toolContent, out exitCode, out toolImage, out toolImageMime, out toolSeconds, outputOnly);
                         toolRan = true;
                     }
-                    else if (jevRetry)
+                    else if (jevRetry && !reviewerAsk)
                     {
                         // The gate declined but the budget is not spent: hand the
                         // call back to the model (without the verdict details, so
@@ -603,7 +800,7 @@ public class LLMClient
                             jevConfidence = jevDecision.Confidence;
                         if (CliRequestApproval(call.Name, call.Arguments, jevConfidence))
                         {
-                            ExecuteTool(call, out toolContent, out exitCode, out toolImage, out toolImageMime, out toolSeconds, outputOnly);
+                            ExecuteTool(effectiveCall, out toolContent, out exitCode, out toolImage, out toolImageMime, out toolSeconds, outputOnly);
                             toolRan = true;
                         }
                         else
@@ -618,7 +815,7 @@ public class LLMClient
                     }
                     else
                     {
-                        ExecuteTool(call, out toolContent, out exitCode, out toolImage, out toolImageMime, out toolSeconds, outputOnly);
+                        ExecuteTool(effectiveCall, out toolContent, out exitCode, out toolImage, out toolImageMime, out toolSeconds, outputOnly);
                         toolRan = true;
                     }
 
@@ -2023,7 +2220,11 @@ public class LLMClient
         for (int i = conversation.Count - 1; i >= 0; i--)
         {
             if (string.Equals(conversation[i].Role, "user", StringComparison.OrdinalIgnoreCase))
-                return conversation[i].Content ?? string.Empty;
+                // The user's own words, not the baked-in context or the
+                // compaction recap that Content may carry after compaction.
+                return string.IsNullOrEmpty(conversation[i].UserText)
+                    ? conversation[i].Content ?? string.Empty
+                    : conversation[i].UserText;
         }
 
         return string.Empty;
@@ -2072,6 +2273,51 @@ public class LLMClient
     }
 
     /// <summary>
+    /// The text the exec auto-reviewer judges for a tool call: the shell
+    /// command for <c>run_shell_command</c>, the script body for
+    /// <c>run_python_script</c>. Null when the arguments cannot be read.
+    /// </summary>
+    private static string ExtractReviewableText(string toolName, string argumentsJson)
+    {
+        if (string.IsNullOrEmpty(argumentsJson))
+            return null;
+        try
+        {
+            JObject arguments = JObject.Parse(argumentsJson);
+            if (string.Equals(toolName, "run_shell_command", StringComparison.OrdinalIgnoreCase))
+                return arguments.Value<string>("command");
+            if (string.Equals(toolName, "run_python_script", StringComparison.OrdinalIgnoreCase))
+                return arguments.Value<string>("script_content");
+        }
+        catch
+        {
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Adds the <c>__execBinding</c> marker (path|sha256) to a tool call's
+    /// argument JSON so ShellTools can re-verify the binding before spawn.
+    /// </summary>
+    private static bool TryInjectExecBinding(string argumentsJson, ExecBinding binding, out string effectiveArguments)
+    {
+        effectiveArguments = null;
+        if (string.IsNullOrEmpty(argumentsJson) || binding == null)
+            return false;
+        try
+        {
+            JObject arguments = JObject.Parse(argumentsJson);
+            arguments["__execBinding"] = ExecBinding.Serialize(binding);
+            effectiveArguments = arguments.ToString(Formatting.None);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Console approval prompt routed through ChatOutput so block spacing stays
     /// accurate. Wire format is FormatApprovalMessage + ApprovalPrompt (the GUI
     /// parses the "Run tool:" ... "Approve? (Y/N): " block from stdout). When
@@ -2094,7 +2340,11 @@ public class LLMClient
             string input = Console.ReadLine();
             ChatOutput.EndInputLine();
             if (input == null)
-                continue;
+            {
+                // stdin closed (e.g. the unattended scheduler): refuse
+                // instead of spinning on EOF forever.
+                return false;
+            }
 
             input = input.Trim();
             if (input.Length == 0)

@@ -3,6 +3,7 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
@@ -78,6 +79,50 @@ namespace ShellTools.Tests
                         new JObject { ["command"] = "echo oops 1>&2" });
                     TestAssert.Equal(0, r.ExitCode, "exit");
                     TestAssert.Contains(r.Text, "oops", "stderr combined into text");
+                });
+
+                TestRunner.Run("binding.verifies_before_spawn", () =>
+                {
+                    string whoami = Path.Combine(
+                        Environment.GetEnvironmentVariable("SystemRoot") ?? @"C:\Windows",
+                        "System32", "whoami.exe");
+                    string hash;
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        StringBuilder hex = new StringBuilder();
+                        foreach (byte b in sha.ComputeHash(File.ReadAllBytes(whoami)))
+                            hex.Append(b.ToString("x2"));
+                        hash = hex.ToString();
+                    }
+
+                    ToolInvokeResult ok = ToolClient.InvokeProduct(Exe, "run_shell_command",
+                        new JObject { ["command"] = whoami, ["__execBinding"] = whoami + "|" + hash });
+                    TestAssert.Equal(0, ok.ExitCode, "correct binding runs");
+
+                    ToolInvokeResult tampered = ToolClient.InvokeProduct(Exe, "run_shell_command",
+                        new JObject { ["command"] = whoami, ["__execBinding"] = whoami + "|00" });
+                    TestAssert.True(tampered.ExitCode != 0, "tampered hash is rejected");
+                    TestAssert.Contains(tampered.Text, "exec binding verification failed",
+                        "rejection reason reported");
+
+                    ToolInvokeResult malformed = ToolClient.InvokeProduct(Exe, "run_shell_command",
+                        new JObject { ["command"] = whoami, ["__execBinding"] = "not-a-binding" });
+                    TestAssert.True(malformed.ExitCode != 0, "malformed binding is rejected");
+
+                    // A binding forged for another executable must not
+                    // authorize a different command.
+                    string ping = Path.Combine(
+                        Environment.GetEnvironmentVariable("SystemRoot") ?? @"C:\Windows",
+                        "System32", "ping.exe");
+                    if (File.Exists(ping))
+                    {
+                        ToolInvokeResult forged = ToolClient.InvokeProduct(Exe, "run_shell_command",
+                            new JObject { ["command"] = ping + " -n 1 127.0.0.1",
+                                ["__execBinding"] = whoami + "|" + hash });
+                        TestAssert.True(forged.ExitCode != 0, "binding forged for another exe is rejected");
+                        TestAssert.Contains(forged.Text, "exec binding verification failed",
+                            "forged binding rejection reported");
+                    }
                 });
 
                 TestRunner.Run("output.capped_and_offloaded", () =>

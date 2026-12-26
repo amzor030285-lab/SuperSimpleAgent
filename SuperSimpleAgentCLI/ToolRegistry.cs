@@ -330,6 +330,19 @@ namespace SuperSimpleAgentCLI
         }
 
         /// <summary>
+        /// Executable path of a tool (empty for unknown tools). Its
+        /// directory is the working directory tool processes run in,
+        /// which relative shell commands resolve against.
+        /// </summary>
+        public string GetToolExecutablePath(string toolName)
+        {
+            ToolDefinition def;
+            if (!Tools.TryGetValue(toolName, out def))
+                return string.Empty;
+            return def.ExecutablePath ?? string.Empty;
+        }
+
+        /// <summary>
         /// Calls each package's context injector for packages that have at least
         /// one enabled tool, and returns all non-empty results for injection into the system prompt.
         /// </summary>

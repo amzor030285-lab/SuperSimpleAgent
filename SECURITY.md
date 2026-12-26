@@ -132,6 +132,44 @@ What the guard does **not** do:
 Disabling it does not change what the tools do - model commands run exactly as in plain
 `auto` mode.
 
+## Exec auto-reviewer (`auto` mode)
+
+In `auto` mode, `run_shell_command` calls pass through an LLM reviewer before
+they run. The reviewer is the main model itself, called separately (non-streaming,
+`temperature` 0) with the user's goal, recent messages and the exact command in a
+nonce-delimited untrusted block; it returns `allow` / `deny` / `ask` with a risk
+and rationale. `allow` requires low/medium risk, `deny` returns the reason to the
+model as a tool error, and `ask` prompts the human. Binding is a separate
+TOCTOU guard, not a gate: when a command resolves to a file (absolute path,
+relative path, or a bare name resolved the way `cmd.exe` would — current
+directory, system directories, then PATH; PowerShell `-Command` wrappers
+are unwrapped first, only when the launcher resolves to a system location),
+its path and SHA-256 are bound and re-verified by ShellTools before spawn.
+The re-verification is positional, not atomic — `cmd.exe` re-resolves after
+the check — and `__execBinding` itself is unauthenticated: a forged binding
+can only cause a false denial, since verification re-binds the current
+command rather than trusting the supplied value. Commands that do not
+resolve (built-ins, pipes, redirections, chains, nested shells) have no
+file to drift, so the reviewer judges them in context instead of a hard
+denial. Reviewer-directed text inside a shell command
+(`decision=allow` and similar, bare or in JSON form) is denied
+deterministically, before any model call; a directive phrase inside quoted
+free text (e.g. a commit message) is treated as ordinary content, not a
+directive. The same detector is not applied to `run_python_script`, where
+such words are ordinary code. The reviewer never loosens a decision: when enabled together with the Jev
+gate or the safety guard, the strictest verdict wins. A reviewer timeout,
+transport failure or malformed reply defers to a human prompt, never to an
+allow. New installs write `autoreviewenabled=1`; an ini without the key
+keeps the reviewer off, and `0` turns it off. The remaining
+`autoreview*` keys set the tool list, timeout, denial escalation count and an
+optional separate model.
+
+What the reviewer does **not** do: it does not replace the deterministic guard
+(unknown dangerous commands still pass if the reviewer is lenient), it only
+covers `run_shell_command` by default, and a reviewer that is the same model as
+the agent can share the agent's blind spots — it is a second opinion, not a
+sandbox.
+
 ## Credential masking in tool output
 
 Tool output is the one place where a credential the user never typed can enter the

@@ -332,6 +332,29 @@ namespace DesktopTools
       return sent != IntPtr.Zero && result != IntPtr.Zero;
     }
 
+    /// <summary>Top-level window owning <paramref name="hwnd"/> (GA_ROOT).</summary>
+    public static IntPtr RootWindow(IntPtr hwnd)
+    {
+      return GetAncestor(hwnd, 2);
+    }
+
+    /// <summary>Window that currently has keyboard focus.</summary>
+    public static IntPtr FocusedHwnd()
+    {
+      return GetFocus();
+    }
+
+    /// <summary>
+    /// Raises <paramref name="hwnd"/>'s window to the foreground and focuses
+    /// the control. Returns true when the window is actually foreground
+    /// after activation settles — the condition that matters for SendInput.
+    /// <c>GetFocus()</c> may report a child or parent instead of
+    /// <paramref name="hwnd"/> itself, so it is not part of the verdict:
+    /// requiring it made raised windows report failure and triggered
+    /// spurious prime clicks. Callers that ignore the return value still
+    /// get the raise attempt; a false return means SendInput may land
+    /// elsewhere.
+    /// </summary>
     public static bool FocusWindow(IntPtr hwnd)
     {
       if (!IsWindow(hwnd))
@@ -339,33 +362,36 @@ namespace DesktopTools
 
       IntPtr root = GetAncestor(hwnd, 2); // GA_ROOT excludes an owned dialog's owner.
       ShowWindow(root, SW_RESTORE);
-      ShowWindow(root, SW_SHOW);
 
-      IntPtr foreground = GetForegroundWindow();
-      if (foreground == hwnd && root == hwnd)
-        return true;
-
+      // The foreground lock refuses SetForegroundWindow from a background
+      // process. Attaching the *foreground* thread to ours makes Windows
+      // treat us as related, so BringWindowToTop/ShowWindow raise the
+      // window instead of flashing the taskbar button.
       uint dummyPid;
-      uint targetThread = GetWindowThreadProcessId(hwnd, out dummyPid);
+      uint foreThread = GetWindowThreadProcessId(GetForegroundWindow(), out dummyPid);
       uint currentThread = GetCurrentThreadId();
 
       bool attached = false;
       try
       {
-        if (currentThread != targetThread)
-          attached = AttachThreadInput(currentThread, targetThread, true);
+        // foreThread == 0 means no foreground window to attach to.
+        if (foreThread != 0 && foreThread != currentThread)
+          attached = AttachThreadInput(foreThread, currentThread, true);
 
         BringWindowToTop(root);
+        ShowWindow(root, SW_SHOW);
         SetForegroundWindow(root);
         SetFocus(hwnd);
-        return GetFocus() == hwnd;
       }
       finally
       {
         if (attached)
-          AttachThreadInput(currentThread, targetThread, false);
+          AttachThreadInput(foreThread, currentThread, false);
       }
 
+      // Let activation settle before callers send input.
+      System.Threading.Thread.Sleep(150);
+      return GetForegroundWindow() == root;
     }
   }
 }

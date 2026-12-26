@@ -75,7 +75,7 @@ namespace DesktopTools
       }
     }
 
-    public static void ClickAtScreenPoint(int x, int y, MouseButton button, int clickCount, KeyModifiers modifiers)
+    public static void ClickAtScreenPoint(int x, int y, MouseButton button, int clickCount, KeyModifiers modifiers, bool prime)
     {
       if (clickCount < 1)
         clickCount = 1;
@@ -84,6 +84,27 @@ namespace DesktopTools
       GetMouseButtonFlags(button, out downFlag, out upFlag);
 
       MoveAbsolute(x, y);
+
+      // Prime click only when the window could not be raised first:
+      // a first click at the target activates the window (SendInput
+      // into a background window goes nowhere), so the real click(s)
+      // below land in the raised window. Sent before HoldModifiers so
+      // it is a plain activation click, not a modifier click, and
+      // always Left: a Right/Middle prime would open a context menu
+      // in whatever window is visible before the real click. Kept
+      // outside the double-click window so it does not merge with the
+      // real pair. When the window was already raised, a prime click
+      // would double every real click (toggling buttons twice), so
+      // it is skipped.
+      if (prime)
+      {
+        SendInput(2, new[]
+        {
+          MouseFlagInput(MOUSEEVENTF_LEFTDOWN),
+          MouseFlagInput(MOUSEEVENTF_LEFTUP)
+        }, Marshal.SizeOf(typeof(INPUT)));
+        System.Threading.Thread.Sleep((int)GetDoubleClickTime() + 50);
+      }
 
       HoldModifiers(modifiers, keyUp: false);
       try
@@ -110,23 +131,40 @@ namespace DesktopTools
       }
     }
 
-    public static void ClickControlCenter(IntPtr hwnd, MouseButton button, int clickCount, KeyModifiers modifiers)
+    public static void ClickControlCenter(IntPtr hwnd, MouseButton button, int clickCount, KeyModifiers modifiers, bool prime)
     {
       int x, y;
       if (!TryGetWindowCenter(hwnd, out x, out y))
         throw new InvalidOperationException("could not get control rect for hwnd " + FormatHwnd(hwnd));
 
-      ClickAtScreenPoint(x, y, button, clickCount, modifiers);
+      ClickAtScreenPoint(x, y, button, clickCount, modifiers, prime);
     }
 
     /// <summary>
     /// Press at (fromX,fromY), move to (toX,toY) in steps, then release. Uses the real
     /// cursor via SendInput — same path as ClickAtScreenPoint.
     /// </summary>
-    public static void DragAtScreenPoints(int fromX, int fromY, int toX, int toY, MouseButton button, KeyModifiers modifiers)
+    public static void DragAtScreenPoints(int fromX, int fromY, int toX, int toY, MouseButton button, KeyModifiers modifiers, bool prime)
     {
       uint downFlag, upFlag;
       GetMouseButtonFlags(button, out downFlag, out upFlag);
+
+      // Prime click only when the window could not be raised first:
+      // activates the window so the drag below lands in it instead of
+      // in whatever is on top. Always Left: a Right/Middle prime
+      // would open a context menu at the drag start before the real
+      // press. Wait out the double-click window so the drag press is
+      // not seen as a double-click at the same point.
+      if (prime)
+      {
+        MoveAbsolute(fromX, fromY);
+        SendInput(2, new[]
+        {
+          MouseFlagInput(MOUSEEVENTF_LEFTDOWN),
+          MouseFlagInput(MOUSEEVENTF_LEFTUP)
+        }, Marshal.SizeOf(typeof(INPUT)));
+        System.Threading.Thread.Sleep((int)GetDoubleClickTime() + 50);
+      }
 
       MoveAbsolute(fromX, fromY);
       System.Threading.Thread.Sleep(30);

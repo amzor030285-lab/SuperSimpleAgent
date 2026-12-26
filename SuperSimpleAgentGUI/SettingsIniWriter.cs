@@ -188,6 +188,15 @@ namespace SuperSimpleAgentGUI
                 // Auto mode hands a gate-declined call back to the model this many
                 // times before the human is asked. 0 restores the old behaviour.
                 "jevretrylimit=3",
+                // Exec auto-reviewer: in auto mode only, the main model judges
+                // run_shell_command calls (binding + allow/deny/ask). On by
+                // default so auto mode needs no extra setup; off switches the
+                // layer out entirely and the Jev gate / guard behave as before.
+                "autoreviewenabled=1",
+                "autoreviewtools=run_shell_command",
+                "autoreviewtimeoutms=30000",
+                "autoreviewmaxdenials=3",
+                "autoreviewmodel=",
             };
         }
     }

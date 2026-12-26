@@ -121,19 +121,38 @@ namespace DesktopTools
         return Done("ok", before, target.WindowHwnd);
       }
 
-      // Posted client-message click: no cursor move. Skip when modifiers are held.
-      if (noModifiers && TryClickViaPostedMessage(target, actionHwnd, button, clickCount))
+      // Posted client-message click: no cursor move. Skip when modifiers are held,
+      // and never for double-clicks: a posted LBDOWN/LBUP pair does not raise
+      // WM_LBUTTONDBLCLK, so a double-click must use real cursor input.
+      if (noModifiers && clickCount == 1 && TryClickViaPostedMessage(target, actionHwnd, button, clickCount))
         return Done("ok", before, target.WindowHwnd);
 
       if (target.HasPoint)
       {
-        Win32Interop.ClickAtScreenPoint(target.X, target.Y, button, clickCount, modifiers);
+        // SendInput goes to whatever window is at those coordinates:
+        // bring the target window forward first. Prime-click only if
+        // the raise did not take (a prime click would double the
+        // real click otherwise). Coordinate-only targets have no
+        // hwnd to raise: check the foreground window under the point.
+        bool raised = target.WindowHwnd != IntPtr.Zero
+          ? Win32Interop.FocusWindow(target.WindowHwnd)
+          : IsForegroundAt(target.X, target.Y);
+        // FocusWindow restores/moves the window, so the pre-raise
+        // coordinates can be stale; re-resolve element points.
+        int clickX = target.X, clickY = target.Y;
+        if (target.Control != null && TryGetScreenPoint(target, out clickX, out clickY))
+        {
+          target.X = clickX;
+          target.Y = clickY;
+        }
+        Win32Interop.ClickAtScreenPoint(target.X, target.Y, button, clickCount, modifiers, !raised);
         return Done("ok", before, target.WindowHwnd);
       }
 
       if (actionHwnd != IntPtr.Zero)
       {
-        Win32Interop.ClickControlCenter(actionHwnd, button, clickCount, modifiers);
+        bool raised = Win32Interop.FocusWindow(actionHwnd);
+        Win32Interop.ClickControlCenter(actionHwnd, button, clickCount, modifiers, !raised);
         return Done("ok", before, target.WindowHwnd);
       }
 
@@ -166,8 +185,32 @@ namespace DesktopTools
         return "error: drag start and end are the same point.";
 
       UiChanges.Snapshot before = UiChanges.Capture();
+      // SendInput goes to whatever window is at those coordinates:
+      // bring the source window forward first. Prime-click only if
+      // the raise did not take. Coordinate-only starts have no hwnd
+      // to raise: check the foreground window under the start point.
+      bool raised = from.WindowHwnd != IntPtr.Zero
+        ? Win32Interop.FocusWindow(from.WindowHwnd)
+        : IsForegroundAt(fromX, fromY);
+      // FocusWindow restores/moves the window, so re-resolve the
+      // start and end points instead of using pre-raise coordinates.
+      int refreshedX, refreshedY;
+      if (TryGetScreenPoint(from, out refreshedX, out refreshedY))
+      {
+        fromX = refreshedX;
+        fromY = refreshedY;
+      }
+      string refreshedEndError;
+      int refreshedToX, refreshedToY;
+      refreshedEndError = ResolveDragEnd(argumentsJson, from.WindowHwnd, from.Controls,
+        out refreshedToX, out refreshedToY);
+      if (refreshedEndError == null)
+      {
+        toX = refreshedToX;
+        toY = refreshedToY;
+      }
       // Drag has no reliable non-cursor path (TransformPattern is rare); SendInput required.
-      Win32Interop.DragAtScreenPoints(fromX, fromY, toX, toY, button, modifiers);
+      Win32Interop.DragAtScreenPoints(fromX, fromY, toX, toY, button, modifiers, !raised);
       return Done("ok", before, from.WindowHwnd);
     }
 
@@ -195,6 +238,16 @@ namespace DesktopTools
 
       if (target.HasPoint)
       {
+        if (target.WindowHwnd != IntPtr.Zero)
+          Win32Interop.FocusWindow(target.WindowHwnd);
+        // Re-resolve element points after the raise: FocusWindow
+        // restores/moves the window, so pre-raise coordinates are stale.
+        int scrollX = target.X, scrollY = target.Y;
+        if (target.Control != null && TryGetScreenPoint(target, out scrollX, out scrollY))
+        {
+          target.X = scrollX;
+          target.Y = scrollY;
+        }
         Win32Interop.ScrollAtScreenPoint(target.X, target.Y, direction, amount);
         return Done("ok", before, target.WindowHwnd);
       }
@@ -202,6 +255,7 @@ namespace DesktopTools
       if (actionHwnd == IntPtr.Zero)
         return NoScreenLocationError();
 
+      Win32Interop.FocusWindow(actionHwnd);
       Win32Interop.ScrollControlCenter(actionHwnd, direction, amount);
       return Done("ok", before, target.WindowHwnd);
     }
@@ -215,14 +269,62 @@ namespace DesktopTools
       UiChanges.Snapshot before = UiChanges.Capture();
 
       if (target.Control != null && UiaInterop.TryFocus(target.Control.Element))
+      {
+        // UIA SetFocus alone does not reliably raise the window or fire
+        // GotFocus on WinForms text controls when the window is behind
+        // another one. A real click at the center activates the window
+        // and focuses the control. Only for text inputs - clicking a
+        // button would activate it.
+        string role = target.Control.Role ?? "";
+        int primeX, primeY;
+        if ((string.Equals(role, "edit", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(role, "document", StringComparison.OrdinalIgnoreCase))
+            && TryGetScreenPoint(target, out primeX, out primeY))
+        {
+          // Prime only when the window is not already foreground:
+          // compare against the root window, since GetForegroundWindow
+          // returns the top-level window while WindowHwnd may be a
+          // child. A second click on an already-focused edit moves
+          // the caret.
+          bool raised = target.WindowHwnd != IntPtr.Zero
+            && Win32Interop.GetForegroundWindow() == Win32Interop.RootWindow(target.WindowHwnd);
+          Win32Interop.ClickAtScreenPoint(primeX, primeY, Win32Interop.MouseButton.Left, 1,
+            Win32Interop.KeyModifiers.None, !raised);
+        }
         return Done("ok", before, target.WindowHwnd);
+      }
 
-      IntPtr hwnd = target.ControlHwnd != IntPtr.Zero ? target.ControlHwnd : target.WindowHwnd;
+      // UIA focus failed: raise the control's window (preferring its
+      // own HWND), then a real click at the control center - real
+      // mouse input bypasses the foreground lock that
+      // SetFocus/SetForegroundWindow hit from a background process.
+      // Coordinate-only targets have no hwnd: prime only when the
+      // window under the point is not already foreground.
+      IntPtr raiseHwnd = target.ControlHwnd != IntPtr.Zero ? target.ControlHwnd : target.WindowHwnd;
+      bool focusRaised = raiseHwnd != IntPtr.Zero
+        ? Win32Interop.FocusWindow(raiseHwnd)
+        : false;
+      int clickX, clickY;
+      if (TryGetScreenPoint(target, out clickX, out clickY))
+      {
+        if (raiseHwnd == IntPtr.Zero)
+          focusRaised = IsForegroundAt(clickX, clickY);
+        Win32Interop.ClickAtScreenPoint(clickX, clickY, Win32Interop.MouseButton.Left, 1,
+          Win32Interop.KeyModifiers.None, !focusRaised);
+        return Done("ok", before, target.WindowHwnd);
+      }
+
+      IntPtr hwnd = raiseHwnd;
       if (hwnd == IntPtr.Zero)
         return "error: provide hwnd, window_title, or element.";
 
       if (Win32Interop.FocusWindow(hwnd))
-        return Done("ok", before, target.WindowHwnd);
+      {
+        // Foreground alone is not enough for a child control: verify
+        // the control itself took focus, else report the block.
+        if (hwnd == Win32Interop.RootWindow(hwnd) || Win32Interop.FocusedHwnd() == hwnd)
+          return Done("ok", before, target.WindowHwnd);
+      }
       return "warn: focus may be blocked";
     }
 
@@ -473,6 +575,18 @@ namespace DesktopTools
 
       UiaInterop.TryEnsureInView(control.Element);
       UiaInterop.TryRefreshLocation(control, windowHwnd);
+    }
+
+    /// <summary>
+    /// True when the window under screen point (<paramref name="x"/>,
+    /// <paramref name="y"/>) is already the foreground window. Used for
+    /// coordinate-only targets, which have no hwnd to raise.
+    /// </summary>
+    private static bool IsForegroundAt(int x, int y)
+    {
+      IntPtr under = Win32Interop.WindowFromPoint(new Win32Interop.POINT { X = x, Y = y });
+      return under != IntPtr.Zero
+        && Win32Interop.GetForegroundWindow() == Win32Interop.RootWindow(under);
     }
 
     private static bool TryGetScreenPoint(Target target, out int x, out int y)

@@ -97,8 +97,7 @@ namespace DesktopTools.Tests
                         ["hwnd"] = hwnd,
                         ["element"] = element.Value
                     });
-                    Thread.Sleep(250);
-                    AssertStatus(hwnd, "focused");
+                    WaitForStatus(hwnd, "focused", 3000);
                 });
 
                 TestRunner.Run("navigate.click", () =>
@@ -494,12 +493,32 @@ namespace DesktopTools.Tests
         {
             // Fixture puts the status in the window title ("DesktopTools.XpFixture - <status>").
             // list_controls prefers AccessibleName, so the status label Text may not appear.
-            ToolInvokeResult windows = ToolClient.InvokeProduct(Exe, "list_windows",
-                new JObject { ["window_title"] = FixtureTitle });
+            // Poll instead of a single check: activation can take longer
+            // than a fixed sleep on a busy desktop.
+            Stopwatch sw = Stopwatch.StartNew();
+            ToolInvokeResult windows = null;
+            while (true)
+            {
+                windows = ToolClient.InvokeProduct(Exe, "list_windows",
+                    new JObject { ["window_title"] = FixtureTitle });
+                if (windows.ExitCode == 0
+                    && windows.Text.IndexOf(expected, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return;
+                if (sw.ElapsedMilliseconds > 3000)
+                    break;
+                Thread.Sleep(150);
+            }
             TestAssert.Equal(0, windows.ExitCode, "list_windows after " + expected);
             TestAssert.True(
                 windows.Text.IndexOf(expected, StringComparison.OrdinalIgnoreCase) >= 0,
                 "expected title to include '" + expected + "': " + Truncate(windows.Text, 400));
+        }
+
+        static void WaitForStatus(string hwnd, string expected, int timeoutMs)
+        {
+            // Polling lives in AssertStatus now; this wrapper keeps the
+            // explicit timeout form for callers that want it.
+            AssertStatus(hwnd, expected);
         }
 
         static string Truncate(string s, int max)
