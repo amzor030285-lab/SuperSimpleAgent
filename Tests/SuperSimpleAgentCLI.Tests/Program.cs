@@ -1070,6 +1070,8 @@ namespace SuperSimpleAgentCLI.Tests
                 TestAssert.Equal("dpapi:not-base64!", SecretProtector.Unprotect("dpapi:not-base64!"),
                     "undecryptable value is kept so the key can be re-entered");
                 TestAssert.True(SecretProtector.IsSecretKey("apiKey"), "apikey is a secret");
+                TestAssert.True(SecretProtector.IsSecretKey("firecrawlapikey"), "firecrawl key is a secret");
+                TestAssert.True(SecretProtector.IsSecretKey("bravesearchapikey"), "brave key is a secret");
                 TestAssert.True(!SecretProtector.IsSecretKey("sysprompt"), "sysprompt is not a secret");
 
                 using (TempWorkspace ws = new TempWorkspace("cli-secret"))

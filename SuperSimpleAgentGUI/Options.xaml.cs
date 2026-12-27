@@ -1181,6 +1181,12 @@ namespace SuperSimpleAgentGUI
                         else if (control is TextBox tb)
                             value = tb.Text;
                     }
+                    // Secret options (API keys) are DPAPI-protected on disk, like
+                    // the System/RAG keys; the plaintext shown in the control is
+                    // re-protected here. Protect is idempotent for already
+                    // protected values.
+                    if (SecretProtector.IsSecretKey(opt.Name))
+                        value = SecretProtector.Protect(value);
                     groupLines.Add(opt.Name.ToLowerInvariant() + "=" + value);
                 }
                 sections.Add(new KeyValuePair<string, List<string>>(group.Key, groupLines));

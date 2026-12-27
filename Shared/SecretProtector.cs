@@ -55,6 +55,7 @@ public static class SecretProtector
         "apikey",
         "embeddingsapikey",
         "firecrawlapikey",
+        "bravesearchapikey",
         "jevapikey",
     };
 
