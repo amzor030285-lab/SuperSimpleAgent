@@ -230,8 +230,9 @@ namespace SuperSimpleAgentCLI
             }
             catch
             {
-                // No curl fallback here on purpose: a reviewer that cannot
-                // reach the model defers to a human (see the caller).
+                // PostJsonHttp already retried via curl.exe on TLS failures;
+                // a reviewer that still cannot reach the model defers to a
+                // human (see the caller).
             }
             return ExecReviewDecision.Unanswered();
         }
@@ -260,6 +261,21 @@ namespace SuperSimpleAgentCLI
                 {
                     return reader.ReadToEnd();
                 }
+            }
+            catch (Exception ex)
+            {
+                // XP's native TLS stack cannot negotiate modern HTTPS; the main
+                // client and embeddings fall back to curl.exe for the same
+                // failures. A reviewer that still cannot reach the model defers
+                // to a human.
+                if (TlsCurlFallback.CanAttempt(url, ex))
+                {
+                    int exitCode;
+                    string body = CurlJsonPost.PostJson(url, apiKey, payload, (timeoutMs + 999) / 1000, out exitCode);
+                    if (exitCode == 0 && !string.IsNullOrEmpty(body))
+                        return body;
+                }
+                throw;
             }
             finally
             {

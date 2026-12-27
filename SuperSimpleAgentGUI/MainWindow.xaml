@@ -236,6 +236,24 @@
                      Background="{DynamicResource ChatBackgroundColorBrush}"
                      Foreground="{DynamicResource ChatTextColorBrush}"
                      ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <!-- Two lines: the title owns the full width (ellipsis
+                             + tooltip for the full text), and the metadata
+                             line carries the exact save date+time, never
+                             truncated. -->
+                        <StackPanel>
+                            <TextBlock Text="{Binding Title}"
+                                       TextTrimming="CharacterEllipsis"
+                                       ToolTip="{Binding Title}"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource ChatTextColorBrush}" />
+                            <TextBlock Text="{Binding Meta}"
+                                       FontSize="10"
+                                       Foreground="#FF808080" />
+                        </StackPanel>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
                 <ListBox.GroupStyle>
                     <GroupStyle>
                         <GroupStyle.HeaderTemplate>

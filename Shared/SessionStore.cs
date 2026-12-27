@@ -115,11 +115,23 @@ public static class SessionStore
         {
             fullPath = SessionPath(dir, name);
 
+            // Saving content identical to what is already on disk must not rewrite
+            // the file: LastSavedAtUtc drives the sidebar's Today/Yesterday/Older
+            // grouping, and the GUI saves the chat it leaves on every switch - a
+            // pointless rewrite would move an untouched chat into today's group.
+            Envelope<T> previous = TryReadEnvelope<T>(fullPath);
+            if (SameContent(previous, title, messages))
+                return true;
+
+            DateTime savedAtUtc = previous != null && previous.SavedAtUtc != DateTime.MinValue
+                ? previous.SavedAtUtc
+                : DateTime.UtcNow;
+
             Envelope<T> envelope = new Envelope<T>
             {
                 Version = CurrentVersion,
                 Title = string.IsNullOrEmpty(title) ? null : title,
-                SavedAtUtc = StableSavedAtUtc<T>(fullPath),
+                SavedAtUtc = savedAtUtc,
                 LastSavedAtUtc = DateTime.UtcNow,
                 Messages = messages ?? new List<T>()
             };
@@ -152,7 +164,10 @@ public static class SessionStore
         {
             fullPath = SessionPath(dir, name);
 
-            DateTime savedAtUtc = StableSavedAtUtc<T>(fullPath);
+            Envelope<T> previous = TryReadEnvelope<T>(fullPath);
+            DateTime savedAtUtc = previous != null && previous.SavedAtUtc != DateTime.MinValue
+                ? previous.SavedAtUtc
+                : DateTime.UtcNow;
 
             int count = messages != null ? messages.Count : 0;
 
@@ -211,27 +226,48 @@ public static class SessionStore
     }
 
     /// <summary>
-    /// The SavedAtUtc of an existing file, or now. Keeping the leading
-    /// SavedAtUtc stable across auto-saves stops the header line from churning
-    /// on every write; LastSavedAtUtc tracks the most recent write.
+    /// Reads an existing session file, or null when absent or unreadable. Keeping
+    /// the leading SavedAtUtc stable across saves stops the header line from
+    /// churning on every write; LastSavedAtUtc tracks the most recent write.
     /// </summary>
-    private static DateTime StableSavedAtUtc<T>(string fullPath)
+    private static Envelope<T> TryReadEnvelope<T>(string fullPath)
     {
-        DateTime savedAtUtc = DateTime.UtcNow;
         try
         {
-            if (File.Exists(fullPath))
-            {
-                Envelope<T> previous = JsonConvert.DeserializeObject<Envelope<T>>(
-                    File.ReadAllText(fullPath, Encoding.UTF8));
-                if (previous != null && previous.SavedAtUtc != DateTime.MinValue)
-                    savedAtUtc = previous.SavedAtUtc;
-            }
+            if (!File.Exists(fullPath))
+                return null;
+            return JsonConvert.DeserializeObject<Envelope<T>>(File.ReadAllText(fullPath, Encoding.UTF8));
         }
         catch
         {
+            return null;
         }
-        return savedAtUtc;
+    }
+
+    /// <summary>
+    /// True when the messages and title already on disk are exactly what would be
+    /// saved now. Messages are compared through their serialized form, so file
+    /// formatting and the envelope timestamps never matter - only the content does.
+    /// </summary>
+    private static bool SameContent<T>(Envelope<T> existing, string title, List<T> messages)
+    {
+        if (existing == null || existing.Messages == null)
+            return false;
+
+        string newTitle = string.IsNullOrEmpty(title) ? null : title;
+        if (!string.Equals(existing.Title, newTitle, StringComparison.Ordinal))
+            return false;
+
+        List<T> incoming = messages ?? new List<T>();
+        if (existing.Messages.Count != incoming.Count)
+            return false;
+        for (int i = 0; i < incoming.Count; i++)
+        {
+            if (!string.Equals(JsonConvert.SerializeObject(existing.Messages[i]),
+                JsonConvert.SerializeObject(incoming[i]), StringComparison.Ordinal))
+                return false;
+        }
+        return true;
     }
 
     public static bool Load<T>(string dir, string name, out List<T> messages)

@@ -1064,6 +1064,50 @@ namespace SuperSimpleAgentGUI.Tests
                 }
             });
 
+            TestRunner.Run("gui.history_sidebar_switch_keeps_untouched_chat", () =>
+            {
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageGuiWorkspace())
+                {
+                    server.FixedReply = "Done.";
+                    server.StreamDelayMs = 5;
+                    WriteGuiIni(ws.Path, server.BaseUrl);
+                    string sessionsDir = Path.Combine(ws.Path, "sessions");
+                    Directory.CreateDirectory(sessionsDir);
+                    string firstPath = Path.Combine(sessionsDir, "hist0.json");
+                    File.WriteAllText(firstPath,
+                        "{\"Version\":1,\"Title\":\"First history chat\","
+                        + "\"SavedAtUtc\":\"2026-01-01T00:00:00Z\",\"Messages\":["
+                        + "{\"Role\":\"user\",\"Content\":\"first chat prompt\"}]}", Encoding.UTF8);
+                    File.WriteAllText(Path.Combine(sessionsDir, "hist1.json"),
+                        "{\"Version\":1,\"Title\":\"Second history chat\","
+                        + "\"SavedAtUtc\":\"2026-01-02T00:00:00Z\",\"Messages\":["
+                        + "{\"Role\":\"user\",\"Content\":\"second chat prompt\"}]}", Encoding.UTF8);
+
+                    using (GuiDriver gui = new GuiDriver(ws.Path))
+                    {
+                        gui.WaitUntilReady(30000);
+                        gui.SelectListItemInWindow("Super Simple Agent", "historyList",
+                            "First history chat", 10000);
+                        gui.WaitUntilIdle(15000);
+                        DateTime openedWrite = File.GetLastWriteTimeUtc(firstPath);
+                        Thread.Sleep(1300);
+                        // Switching away without writing anything must not rewrite
+                        // the chat being left: that rewrite bumped its save time and
+                        // moved it into today's group in the sidebar. The window
+                        // title now carries the first chat's name, so look it up
+                        // by the full title.
+                        gui.SelectListItemInWindow("Super Simple Agent — First history chat",
+                            "historyList", "Second history chat", 10000);
+                        gui.WaitUntilIdle(15000);
+                        TestAssert.True(openedWrite == File.GetLastWriteTimeUtc(firstPath),
+                            "leaving a chat without writing to it keeps its file untouched");
+                        TestAssert.Contains(gui.GetAllText(), "second chat prompt",
+                            "the picked chat is still rendered");
+                    }
+                }
+            });
+
             TestRunner.Run("gui.history_sidebar_guard_while_generating", () =>
             {
                 using (FakeOpenAiServer server = new FakeOpenAiServer())

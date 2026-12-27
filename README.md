@@ -82,7 +82,7 @@ On first use, if `LLMSettings.ini` does not exist, the GUI setup wizard creates 
 -   `customfontfamily`: Font used for all non-code block text in the GUI
 -   `fontsize`: Font size for chat and input text
 -   `markdownparsing`: Enables/disables Markdown rendering in the GUI (`1` or `0`)
--   `historysidebar`: Shows the saved-chat sidebar on the left (`1`, default) or hides it (`0`); the clock button in the toolbar toggles it and writes this key
+-   `historysidebar`: Shows the saved-chat sidebar on the left (`1`, default) or hides it (`0`); the clock button in the toolbar toggles it and writes this key. Each row shows the chat title (full text on hover) and the exact save date+time with the message count; clicking the already-open chat does nothing, a chat switch is refused while one is in flight, and leaving a chat you did not write to does not change its save date (saving unchanged content is a no-op)
 -   `thinkingdisplay`: Model reasoning appearance (`shown`, `collapsed`, or `hidden`; default `collapsed`)
 -   `toolcalldisplay`: Model tool call appearance (`shown`, `collapsed`, or `hidden`; default `collapsed`)
 -   `tooloutputdisplay`: Tool result appearance (`shown`, `collapsed`, or `hidden`; default `shown`)

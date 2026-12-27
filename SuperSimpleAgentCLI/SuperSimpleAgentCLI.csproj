@@ -124,6 +124,9 @@
     <Compile Include="..\Shared\TlsCurlFallback.cs">
       <Link>Shared\TlsCurlFallback.cs</Link>
     </Compile>
+    <Compile Include="..\Shared\CurlJsonPost.cs">
+      <Link>Shared\CurlJsonPost.cs</Link>
+    </Compile>
     <Compile Include="..\Shared\StatusPipe\StatusPipe.cs">
       <Link>Shared\StatusPipe\StatusPipe.cs</Link>
     </Compile>

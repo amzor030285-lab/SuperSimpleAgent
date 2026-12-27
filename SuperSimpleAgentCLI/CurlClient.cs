@@ -18,41 +18,13 @@ namespace SuperSimpleAgentCLI
     {
         /// <summary>
         /// Non-streaming JSON POST. Used for embeddings (and similar one-shot APIs).
-        /// <paramref name="timeoutSeconds"/> caps both the connect phase
-        /// (--connect-timeout) and the whole request (--max-time); a dead server
-        /// must not hang the caller forever.
+        /// The pipe + process plumbing lives in <see cref="CurlJsonPost"/> so the
+        /// other one-shot clients can share it without depending on this class.
         /// </summary>
         public static string PostJson(string fullUrl, string apiKey, JObject payload,
             int timeoutSeconds, out int exitCode)
         {
-            exitCode = -1;
-            try
-            {
-                string output = null;
-                string error = null;
-                Outcome outcome = RunPost(fullUrl, apiKey, payload,
-                    noBuffer: false,
-                    connectTimeoutSeconds: timeoutSeconds,
-                    maxTimeSeconds: timeoutSeconds,
-                    stallSeconds: 0,
-                    activity: null,
-                    process =>
-                    {
-                        Thread errThread = StartStderrReader(process, text => error = text);
-                        output = process.StandardOutput.ReadToEnd();
-                        errThread.Join(5000);
-                    });
-                exitCode = outcome.ExitCode;
-
-                if (exitCode != 0 && string.IsNullOrEmpty(output))
-                    return "cURL failed (exit " + exitCode + "): " + error;
-                return output;
-            }
-            catch (Exception ex)
-            {
-                exitCode = -1;
-                return "cURL fallback failed: " + ex.Message;
-            }
+            return CurlJsonPost.PostJson(fullUrl, apiKey, payload, timeoutSeconds, out exitCode);
         }
 
         /// <summary>

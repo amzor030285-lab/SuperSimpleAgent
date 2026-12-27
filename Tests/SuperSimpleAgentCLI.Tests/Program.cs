@@ -1990,6 +1990,77 @@ namespace SuperSimpleAgentCLI.Tests
                 }
             });
 
+            TestRunner.Run("cli.session_save_skips_unchanged_rewrite", () =>
+            {
+                using (TempWorkspace ws = new TempWorkspace("save-idempotent"))
+                {
+                    string dir = Path.Combine(ws.Path, "sessions");
+                    Directory.CreateDirectory(dir);
+                    List<string> messages = new List<string> { "first", "second" };
+
+                    string fullPath;
+                    TestAssert.True(SessionStore.Save(dir, "keepme", messages, "kept title", out fullPath),
+                        "first save writes the file");
+                    DateTime firstWrite = File.GetLastWriteTimeUtc(fullPath);
+                    Thread.Sleep(1300);
+
+                    // Same content again: the file must not be touched, so its
+                    // save time - which drives the sidebar day grouping - stays put.
+                    TestAssert.True(SessionStore.Save(dir, "keepme", messages, "kept title", out fullPath),
+                        "saving unchanged content still reports success");
+                    TestAssert.True(firstWrite == File.GetLastWriteTimeUtc(fullPath),
+                        "unchanged content does not rewrite the file");
+
+                    Thread.Sleep(1300);
+                    messages.Add("third");
+                    TestAssert.True(SessionStore.Save(dir, "keepme", messages, "kept title", out fullPath),
+                        "changed content saves");
+                    TestAssert.True(File.GetLastWriteTimeUtc(fullPath) > firstWrite,
+                        "changed content rewrites the file");
+
+                    // A title-only change also rewrites.
+                    DateTime secondWrite = File.GetLastWriteTimeUtc(fullPath);
+                    Thread.Sleep(1300);
+                    TestAssert.True(SessionStore.Save(dir, "keepme", messages, "new title", out fullPath),
+                        "retitled save succeeds");
+                    TestAssert.True(File.GetLastWriteTimeUtc(fullPath) > secondWrite,
+                        "a new title rewrites the file");
+                }
+            });
+
+            TestRunner.Run("cli.session_save_after_load_keeps_file", () =>
+            {
+                using (TempWorkspace ws = PackageCliWorkspace())
+                {
+                    WriteCliIni(ws.Path, "http://127.0.0.1:1");
+                    string sessionsDir = Path.Combine(ws.Path, "sessions");
+                    Directory.CreateDirectory(sessionsDir);
+                    string fullPath = Path.Combine(sessionsDir, "loaded.json");
+                    File.WriteAllText(fullPath,
+                        "{\"Version\":1,\"Title\":\"Loaded chat\","
+                        + "\"SavedAtUtc\":\"2026-01-01T00:00:00Z\",\"Messages\":["
+                        + "{\"Role\":\"user\",\"Content\":\"first prompt\"},"
+                        + "{\"Role\":\"assistant\",\"Content\":\"first reply\"}]}", Encoding.UTF8);
+                    DateTime before = File.GetLastWriteTimeUtc(fullPath);
+
+                    string exe = Path.Combine(ws.Path, "SuperSimpleAgentCLI.exe");
+                    using (CliRunner cli = new CliRunner(exe, ws.Path))
+                    {
+                        CliRunner.WaitForText(cli, "You:", 20000);
+                        cli.WriteLine("/load loaded");
+                        CliRunner.WaitForText(cli, "Session loaded: loaded (2 messages)", 15000);
+                        Thread.Sleep(1300);
+                        // Saving the loaded chat without writing anything must not
+                        // rewrite its file: that rewrite bumped the sidebar date and
+                        // moved the chat into today's group.
+                        cli.WriteLine("/save loaded");
+                        CliRunner.WaitForText(cli, "Session saved: loaded", 15000);
+                        TestAssert.True(before == File.GetLastWriteTimeUtc(fullPath),
+                            "saving a loaded chat unchanged keeps the file untouched");
+                    }
+                }
+            });
+
             TestRunner.Run("cli.rename_accepts_spaces_in_names", () =>
             {
                 using (FakeOpenAiServer server = new FakeOpenAiServer())
@@ -3524,6 +3595,45 @@ namespace SuperSimpleAgentCLI.Tests
                 }
             });
 
+            TestRunner.Run("autoreviewer.e2e_curl_fallback_allows", () =>
+            {
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageGuardCliWorkspace())
+                {
+                    // https:// against a plain HTTP server makes the native TLS
+                    // stack fail, so both the main client and the reviewer must
+                    // take the curl fallback instead of deferring to a human.
+                    string httpsUrl = server.BaseUrl.Replace("http://", "https://");
+                    WriteCliIni(ws.Path, httpsUrl, contextWindowSize: 0, tools: "run_shell_command");
+                    File.AppendAllText(Path.Combine(ws.Path, "LLMSettings.ini"),
+                        "autoreviewenabled=1\r\n", Encoding.UTF8);
+                    // The bundled "curl.exe" is this test EXE in reviewer mode:
+                    // first streaming request asks for run_shell_command, later
+                    // ones answer plainly; non-streaming requests get a verdict.
+                    File.Copy(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
+                        "SuperSimpleAgentCLI.Tests.exe"), Path.Combine(ws.Path, "curl.exe"), true);
+                    Environment.SetEnvironmentVariable("FAKE_CURL_MODE", "reviewer");
+                    try
+                    {
+                        string exe = Path.Combine(ws.Path, "SuperSimpleAgentCLI.exe");
+                        using (CliRunner cli = new CliRunner(exe, ws.Path, "--approval auto"))
+                        {
+                            CliRunner.WaitForText(cli, "You:", 20000);
+                            cli.WriteLine("who am I?");
+                            CliRunner.WaitForText(cli, "[auto-reviewed: run_shell_command -> allow", 60000);
+                            CliRunner.WaitForText(cli, "[tool output]", 60000);
+                        }
+                    }
+                    finally
+                    {
+                        Environment.SetEnvironmentVariable("FAKE_CURL_MODE", null);
+                        string counter = Path.Combine(ws.Path, "fake-curl-count.txt");
+                        if (File.Exists(counter))
+                            File.Delete(counter);
+                    }
+                }
+            });
+
             TestRunner.Run("autoreviewer.e2e_deny_blocks_and_model_recovers", () =>
             {
                 using (FakeOpenAiServer server = new FakeOpenAiServer())
@@ -3798,6 +3908,8 @@ namespace SuperSimpleAgentCLI.Tests
                         "autoreviewenabled=0 switches the layer out");
                 }
             });
+
+
 
             TestRunner.Run("autoreviewer.e2e_jev_allow_does_not_override_reviewer_ask", () =>
             {
@@ -6076,6 +6188,48 @@ namespace SuperSimpleAgentCLI.Tests
                     int n;
                     while (ReadFile(handle, buf, (uint)buf.Length, out n, IntPtr.Zero) && n > 0) { }
                     CloseHandle(handle);
+                }
+            }
+
+            if (mode == "reviewer" && Array.IndexOf(args, "-N") < 0)
+            {
+                // Non-streaming POST (CurlClient.PostJson, no -N): answer with a
+                // reviewer verdict so the curl fallback can be exercised.
+                Console.Write(ReviewerChatBody("allow", "low", "via curl fallback"));
+                Console.Out.Flush();
+                return 0;
+            }
+
+            if (mode == "reviewer" && Array.IndexOf(args, "-N") >= 0)
+            {
+                // Streaming chat request through curl: the first one asks for a
+                // run_shell_command tool call, later ones answer plainly so the
+                // turn ends. Count calls in a file next to the fake exe.
+                string counterPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
+                    "fake-curl-count.txt");
+                int count = 0;
+                if (File.Exists(counterPath))
+                    int.TryParse(File.ReadAllText(counterPath).Trim(), out count);
+                count++;
+                File.WriteAllText(counterPath, count.ToString());
+                if (count == 1)
+                {
+                    string whoami = Path.Combine(
+                        Environment.GetEnvironmentVariable("SystemRoot") ?? @"C:\Windows",
+                        "System32", "whoami.exe");
+                    string toolArgs = new JObject { ["command"] = whoami }
+                        .ToString(Newtonsoft.Json.Formatting.None)
+                        .Replace("\\", "\\\\").Replace("\"", "\\\"");
+                    string toolEvt = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null," +
+                        "\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"type\":\"function\"," +
+                        "\"function\":{\"name\":\"run_shell_command\",\"arguments\":\"\"}}]}}]}\n\n" +
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[" +
+                        "{\"index\":0,\"function\":{\"arguments\":\"" + toolArgs + "\"}}]}}]}\n\n" +
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" +
+                        "data: [DONE]\n\n";
+                    Console.Write(toolEvt);
+                    Console.Out.Flush();
+                    return 0;
                 }
             }
 

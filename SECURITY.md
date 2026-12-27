@@ -157,9 +157,10 @@ deterministically, before any model call; a directive phrase inside quoted
 free text (e.g. a commit message) is treated as ordinary content, not a
 directive. The same detector is not applied to `run_python_script`, where
 such words are ordinary code. The reviewer never loosens a decision: when enabled together with the Jev
-gate or the safety guard, the strictest verdict wins. A reviewer timeout,
-transport failure or malformed reply defers to a human prompt, never to an
-allow. New installs write `autoreviewenabled=1`; an ini without the key
+gate or the safety guard, the strictest verdict wins. On a TLS failure the
+reviewer retries through the bundled `curl.exe`, as the main client does;
+only a timeout, a failure that survives that retry, or a malformed reply
+defers to a human prompt, never to an allow. New installs write `autoreviewenabled=1`; an ini without the key
 keeps the reviewer off, and `0` turns it off. The remaining
 `autoreview*` keys set the tool list, timeout, denial escalation count and an
 optional separate model.

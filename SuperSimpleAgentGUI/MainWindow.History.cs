@@ -21,11 +21,16 @@ namespace SuperSimpleAgentGUI
             // sees properties - public fields would silently never group.
             public string Name { get; set; }
             public string Group { get; set; }
-            public string Display { get; set; }
+            // Line 1 of the row. ToString returns the title so the UIA name
+            // of the list item stays the title (tests select rows by it).
+            public string Title { get; set; }
+            // Line 2: message count and the exact save date+time, never
+            // truncated - the concrete timestamp is what the row is read for.
+            public string Meta { get; set; }
 
             public override string ToString()
             {
-                return Display;
+                return Title;
             }
         }
 
@@ -177,7 +182,8 @@ namespace SuperSimpleAgentGUI
                     {
                         Name = info.Name,
                         Group = group,
-                        Display = title + "  —  " + info.MessageCount + " msgs  —  " + whenText
+                        Title = title,
+                        Meta = info.MessageCount + " msgs  ·  " + whenText
                     });
                 }
 
@@ -212,6 +218,15 @@ namespace SuperSimpleAgentGUI
 
             HistoryEntry entry = historyList.SelectedItem as HistoryEntry;
             if (entry == null)
+                return;
+
+            // Clicking the already-open chat must not rewrite its file
+            // (a pointless /save would bump its save time) and must not
+            // stack switches while one is still in flight.
+            if (_switchInFlight)
+                return;
+            if (!string.IsNullOrEmpty(_currentSession)
+                && string.Equals(entry.Name, _currentSession, StringComparison.OrdinalIgnoreCase))
                 return;
 
             if (_isGenerating || _compacting)

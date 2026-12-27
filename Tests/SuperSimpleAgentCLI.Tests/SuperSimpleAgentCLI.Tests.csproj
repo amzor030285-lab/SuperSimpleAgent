@@ -129,6 +129,12 @@
     <Compile Include="..\..\SuperSimpleAgentCLI\ExecReviewerClient.cs">
       <Link>CLI\ExecReviewerClient.cs</Link>
     </Compile>
+    <Compile Include="..\..\Shared\CurlJsonPost.cs">
+      <Link>Shared\CurlJsonPost.cs</Link>
+    </Compile>
+    <Compile Include="..\..\Shared\TlsCurlFallback.cs">
+      <Link>Shared\TlsCurlFallback.cs</Link>
+    </Compile>
     <Compile Include="..\..\Shared\ExecBinding.cs">
       <Link>Shared\ExecBinding.cs</Link>
     </Compile>
