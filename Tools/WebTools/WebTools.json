@@ -8,6 +8,7 @@
         { "name": "FirecrawlEndpoint", "label": "Firecrawl API base URL (optional)", "type": "string", "default": "" },
         { "name": "FirecrawlApiKey", "label": "Firecrawl API key (optional)", "type": "string", "default": "" },
         { "name": "SearXNGInstance", "label": "SearXNG Instance (optional, must support JSON API)", "type": "string", "default": "" },
+        { "name": "BraveSearchApiKey", "label": "Brave Search API key (optional, free tier)", "type": "string", "default": "" },
         { "name": "userAgent", "label": "User Agent", "type": "string", "default": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36" }
     ],
     "tools": [

@@ -29,11 +29,12 @@ namespace WebTools
                             string searxngInstance = ToolHelper.GetConfigValue("searxnginstance");
                             string firecrawlEndpoint = ToolHelper.GetConfigValue("firecrawlendpoint");
                             string firecrawlApiKey = ToolHelper.GetConfigValue("firecrawlapikey");
+                            string braveSearchApiKey = ToolHelper.GetConfigValue("bravesearchapikey");
                             int maxSearchResults = ToolHelper.GetConfigInt("maxsearchresults", 20);
                             int exitCode;
                             string output = WebBrowser.RunWebSearch(
                                 query, searxngInstance, firecrawlEndpoint, firecrawlApiKey,
-                                maxSearchResults, out exitCode);
+                                braveSearchApiKey, maxSearchResults, out exitCode);
                             return new ToolResult(output, exitCode);
                         }
 

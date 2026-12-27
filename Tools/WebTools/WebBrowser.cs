@@ -79,7 +79,7 @@ namespace WebTools
 
                 string response = CurlHelper.PostJson(
                     scrapeUrl, payload.ToString(Formatting.None), out exitCode,
-                    CurlHelper.FirecrawlAuthHeaders(apiKey));
+                    extraHeaders: CurlHelper.FirecrawlAuthHeaders(apiKey));
 
                 if (exitCode != 0 || string.IsNullOrWhiteSpace(response))
                     return false;
@@ -482,21 +482,45 @@ namespace WebTools
         }
 
         public static string RunWebSearch(string query, string searxngInstance,
-            string firecrawlEndpoint, string firecrawlApiKey, int maxSearchResults, out int exitCode)
+            string firecrawlEndpoint, string firecrawlApiKey, string braveSearchApiKey,
+            int maxSearchResults, out int exitCode)
         {
             string output = "";
             exitCode = 0;
 
-            // SearXNG > Firecrawl > DDG > Wiby
+            // SearXNG > Firecrawl (configured or keyless cloud) > Keenable > Brave
+            // > Exa > Parallel > DDG > Wiby. Each engine only runs while the
+            // previous one returned nothing, so a dead engine falls through.
             if (!string.IsNullOrWhiteSpace(searxngInstance))
             {
                 output = SearchHandler.RunSearXNGSearch(query, searxngInstance, maxSearchResults, out exitCode);
             }
 
-            if (string.IsNullOrWhiteSpace(output) && !string.IsNullOrWhiteSpace(firecrawlEndpoint))
+            if (string.IsNullOrWhiteSpace(output))
             {
                 output = SearchHandler.RunFirecrawlSearch(
                     query, firecrawlEndpoint, firecrawlApiKey, maxSearchResults, out exitCode);
+            }
+
+            if (string.IsNullOrWhiteSpace(output))
+            {
+                output = SearchHandler.RunKeenableSearch(query, maxSearchResults, out exitCode);
+            }
+
+            if (string.IsNullOrWhiteSpace(output) && !string.IsNullOrWhiteSpace(braveSearchApiKey))
+            {
+                output = SearchHandler.RunBraveSearch(
+                    query, braveSearchApiKey, maxSearchResults, out exitCode);
+            }
+
+            if (string.IsNullOrWhiteSpace(output))
+            {
+                output = SearchHandler.RunExaSearch(query, maxSearchResults, out exitCode);
+            }
+
+            if (string.IsNullOrWhiteSpace(output))
+            {
+                output = SearchHandler.RunParallelSearch(query, maxSearchResults, out exitCode);
             }
 
             if (string.IsNullOrWhiteSpace(output))
@@ -512,6 +536,7 @@ namespace WebTools
             if (string.IsNullOrWhiteSpace(output))
             {
                 output = "No results found.";
+                exitCode = -1;
             }
 
             return output;

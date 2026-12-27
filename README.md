@@ -267,7 +267,7 @@ SuperSimpleAgent includes the following 7 tool packages:
         -   `download_file`: Downloads a file using cURL
         -   `download_video`: Downloads an online video using YT-DLP and saves it to the user's desktop
         -   `read_website`: Reads a webpage as Title/Description, body text (image alt+src kept), and a Links section with a configurable cap
-        -   `run_web_search`: Searches the web using SearXNG, with Firecrawl, DDG, and Wiby as fallbacks
+        -   `run_web_search`: Searches the web using SearXNG, then Firecrawl (the public keyless cloud API when no endpoint is configured), Keenable, Brave (with a key), Exa and Parallel (keyless MCP endpoints), with DDG and Wiby as last fallbacks; a dead engine falls through to the next one, and each engine is bounded by a 10s connect / 20s total curl timeout so one hung host cannot stall the chain
     -   Configuration Options
         -   `maxSearchResults`: Maximum number of search results to retrieve (default: `20`)
         -   `maxWebContentLength`: Maximum number of characters to return when reading a webpage (default: `20000`; `0` = no limit)
@@ -275,6 +275,7 @@ SuperSimpleAgent includes the following 7 tool packages:
         -   `FirecrawlEndpoint`: Firecrawl API base URL (e.g. `http://localhost:3002`). If set, `read_website` will attempt to use it to view page content. (default: none)
         -   `FirecrawlApiKey`: Firecrawl API key (optional) (default: none)
         -   `SearXNGInstance`: SearXNG instance to use for running web searches (must support JSON API) (default: none)
+        -   `BraveSearchApiKey`: Brave Search API key (optional; free tier) for the Brave search fallback (default: none)
         -   `userAgent`: User agent to use when making web requests (default: `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36`)
     -   Dependencies
         -   `curl-ca-bundle.crt`: used for cURL

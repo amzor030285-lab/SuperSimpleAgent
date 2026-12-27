@@ -37,11 +37,27 @@
     </Reference>
     <Reference Include="System" />
     <Reference Include="System.Core" />
+    <Reference Include="System.Web" />
+    <Reference Include="Ude">
+      <HintPath>..\..\deps\Ude.dll</HintPath>
+    </Reference>
   </ItemGroup>
   <ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="..\TestHelper.cs">
       <Link>TestHelper.cs</Link>
+    </Compile>
+    <Compile Include="..\..\Tools\WebTools\SearchHandler.cs">
+      <Link>WebTools\SearchHandler.cs</Link>
+    </Compile>
+    <Compile Include="..\..\Tools\WebTools\CurlHelper.cs">
+      <Link>WebTools\CurlHelper.cs</Link>
+    </Compile>
+    <Compile Include="..\..\Tools\ToolHelper.cs">
+      <Link>ToolHelper.cs</Link>
+    </Compile>
+    <Compile Include="..\..\Tools\ConsoleOutputDecoder.cs">
+      <Link>ConsoleOutputDecoder.cs</Link>
     </Compile>
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>

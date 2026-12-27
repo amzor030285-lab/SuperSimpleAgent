@@ -5,6 +5,7 @@ using System.IO;
 using System.Net;
 using System.Text;
 using System.Threading;
+using WebTools;
 
 namespace WebTools.Tests
 {
@@ -83,11 +84,135 @@ namespace WebTools.Tests
                 }
             });
 
+            TestRunner.Run("parse_brave_results", () =>
+            {
+                int exitCode;
+                string parsed = SearchHandler.ParseBraveResults(
+                    "{\"web\":{\"results\":[" +
+                    "{\"url\":\"https://a.example\",\"title\":\"A Title\",\"description\":\"A desc\"}," +
+                    "{\"url\":\"https://b.example\",\"title\":\"B\",\"description\":\"\"}]}}",
+                    out exitCode);
+                TestAssert.Equal(0, exitCode, "exit");
+                TestAssert.Contains(parsed, "https://a.example : A Title - A desc", "first hit");
+                TestAssert.Contains(parsed, "https://b.example : B -", "second hit");
+                TestAssert.Equal("", SearchHandler.ParseBraveResults("{\"web\":{}}", out exitCode),
+                    "no results yields empty");
+            });
+
+            TestRunner.Run("parse_keenable_results", () =>
+            {
+                int exitCode;
+                string parsed = SearchHandler.ParseKeenableResults(
+                    "{\"results\":[" +
+                    "{\"url\":\"https://a.example\",\"title\":\"A\",\"snippet\":\"snip\"}," +
+                    "{\"url\":\"https://b.example\",\"title\":\"B\",\"description\":\"desc only\"}," +
+                    "{\"title\":\"no url\"}]}",
+                    out exitCode);
+                TestAssert.Contains(parsed, "https://a.example : A - snip", "snippet hit");
+                TestAssert.Contains(parsed, "https://b.example : B - desc only", "description fallback");
+                TestAssert.True(!parsed.Contains("no url"), "url-less hit skipped");
+            });
+
+            TestRunner.Run("parse_exa_search_text", () =>
+            {
+                int exitCode;
+                string parsed = SearchHandler.ParseExaSearchText(
+                    "Title: First\r\nURL: https://a.example\r\nHighlights: inline one\r\nsecond line\r\n---\r\n" +
+                    "Title: Second\r\nURL: https://b.example\r\nHighlights:\r\nalpha\r\nbeta",
+                    out exitCode);
+                TestAssert.Contains(parsed, "https://a.example : First - inline one second line",
+                    "inline highlights merged");
+                TestAssert.Contains(parsed, "https://b.example : Second - alpha beta",
+                    "block highlights merged");
+            });
+
+            TestRunner.Run("parse_parallel_results", () =>
+            {
+                int exitCode;
+                string parsed = SearchHandler.ParseParallelResults(
+                    "{\"results\":[" +
+                    "{\"url\":\"https://a.example\",\"title\":\"A\",\"excerpts\":[\"one\",\"two\"]}," +
+                    "{\"url\":\"https://b.example\",\"title\":\"B\",\"excerpts\":{\"text\":\"solo\"}}]}",
+                    out exitCode);
+                TestAssert.Contains(parsed, "https://a.example : A - one two", "array excerpts joined");
+                TestAssert.Contains(parsed, "https://b.example : B -", "single-object excerpts kept");
+                bool threw = false;
+                try
+                {
+                    SearchHandler.ParseParallelResults("not json", out exitCode);
+                }
+                catch
+                {
+                    threw = true;
+                }
+                TestAssert.True(threw, "malformed payload throws (caller falls through)");
+            });
+
+            TestRunner.Run("mcp_candidates", () =>
+            {
+                string[] candidates = SearchHandler.McpCandidates(
+                    "data: {\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}\n\n" +
+                    "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"text\":\"hello\"}]}}\n");
+                TestAssert.Equal(2, candidates.Length, "ping and result are separate candidates");
+                TestAssert.True(candidates[1].Contains("\"hello\""), "result candidate intact");
+
+                string[] joined = SearchHandler.McpCandidates(
+                    "data: {\"result\":{\"content\":[\n" +
+                    "data: {\"text\":\"split\"}]}}\n");
+                TestAssert.Equal(1, joined.Length, "multi-line data: joined");
+                TestAssert.True(joined[0].Contains("\"split\""), "joined payload intact");
+
+                string[] plain = SearchHandler.McpCandidates("{\"result\":{\"content\":[]}}");
+                TestAssert.Equal(1, plain.Length, "plain JSON body is one candidate");
+            });
+
             TestRunner.Run("run_web_search.live", () =>
             {
+                if (!ToolClient.ProductExists("curl.exe"))
+                    TestRunner.Skip("curl.exe not packaged beside test EXE");
+
                 ToolInvokeResult r = ToolClient.InvokeProduct(Exe, "run_web_search",
                     new JObject { ["query"] = "OpenAI" },
                     null,
+                    120000);
+                TestAssert.Equal(0, r.ExitCode, "exit");
+                TestAssert.True(!string.IsNullOrWhiteSpace(r.Text), "non-empty results");
+            });
+
+            TestRunner.Run("run_web_search.dead_firecrawl_still_returns_results", () =>
+            {
+                if (!ToolClient.ProductExists("curl.exe"))
+                    TestRunner.Skip("curl.exe not packaged beside test EXE");
+
+                // A dead Firecrawl endpoint must fall through to later engines
+                // instead of ending the search.
+                JObject config = new JObject
+                {
+                    ["firecrawlendpoint"] = "http://127.0.0.1:1"
+                };
+                ToolInvokeResult r = ToolClient.InvokeProduct(Exe, "run_web_search",
+                    new JObject { ["query"] = "OpenAI" },
+                    config,
+                    120000);
+                TestAssert.Equal(0, r.ExitCode, "exit");
+                TestAssert.True(!string.IsNullOrWhiteSpace(r.Text), "non-empty results");
+            });
+
+            TestRunner.Run("run_web_search.dead_firecrawl_bad_brave_key_still_returns_results", () =>
+            {
+                if (!ToolClient.ProductExists("curl.exe"))
+                    TestRunner.Skip("curl.exe not packaged beside test EXE");
+
+                // With Firecrawl down and a rejected Brave key, the keyless
+                // engines still answer; neither failure ends the search.
+                JObject config = new JObject
+                {
+                    ["firecrawlendpoint"] = "http://127.0.0.1:1",
+                    ["bravesearchapikey"] = "bogus-key"
+                };
+                ToolInvokeResult r = ToolClient.InvokeProduct(Exe, "run_web_search",
+                    new JObject { ["query"] = "OpenAI" },
+                    config,
                     120000);
                 TestAssert.Equal(0, r.ExitCode, "exit");
                 TestAssert.True(!string.IsNullOrWhiteSpace(r.Text), "non-empty results");
