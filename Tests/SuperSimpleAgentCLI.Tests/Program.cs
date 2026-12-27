@@ -2063,6 +2063,67 @@ namespace SuperSimpleAgentCLI.Tests
                 }
             });
 
+            TestRunner.Run("cli.session_list_streams_header", () =>
+            {
+                using (TempWorkspace ws = new TempWorkspace("list-streams"))
+                {
+                    string dir = Path.Combine(ws.Path, "sessions");
+                    Directory.CreateDirectory(dir);
+
+                    List<JObject> messages = new List<JObject>
+                    {
+                        new JObject
+                        {
+                            ["Role"] = "user",
+                            ["Content"] = "hello with image",
+                            ["Image"] = new string('A', 20000),
+                            ["ImageMime"] = "image/png"
+                        },
+                        new JObject
+                        {
+                            ["Role"] = "assistant",
+                            ["Content"] = "reply"
+                        }
+                    };
+                    string fullPath;
+                    TestAssert.True(SessionStore.Save(dir, "withimage", messages, "Image chat", out fullPath),
+                        "save with inline image");
+
+                    File.WriteAllText(Path.Combine(dir, "legacy.json"),
+                        "{\"Version\":1,\"SavedAtUtc\":\"2026-01-01T00:00:00Z\","
+                        + "\"LastSavedAtUtc\":\"2026-01-02T00:00:00Z\",\"Messages\":["
+                        + "{\"Role\":\"assistant\",\"Content\":\"early reply\"},"
+                        + "{\"Role\":\"user\",\"Content\":\"legacy prompt\\nsecond line\"}]}",
+                        Encoding.UTF8);
+
+                    List<SessionStore.SessionInfo> listed = SessionStore.List(dir);
+                    TestAssert.Equal(2, listed.Count, "both files listed");
+
+                    SessionStore.SessionInfo imageInfo = null;
+                    SessionStore.SessionInfo legacyInfo = null;
+                    foreach (SessionStore.SessionInfo info in listed)
+                    {
+                        if (info.Name == "withimage") imageInfo = info;
+                        if (info.Name == "legacy") legacyInfo = info;
+                    }
+                    TestAssert.True(imageInfo != null, "image session present");
+                    TestAssert.Equal("Image chat", imageInfo.Title, "titled session title");
+                    TestAssert.Equal(2, imageInfo.MessageCount, "image session message count");
+                    TestAssert.True(imageInfo.LastSavedAtUtc != DateTime.MinValue,
+                        "last saved time streamed from header");
+                    TestAssert.True(imageInfo.SizeBytes > 20000, "size from file, not parsed content");
+
+                    TestAssert.True(legacyInfo != null, "legacy session present");
+                    TestAssert.Equal("legacy prompt second line", legacyInfo.Title,
+                        "legacy title derived from first user message");
+                    TestAssert.Equal(2, legacyInfo.MessageCount, "legacy message count");
+                    TestAssert.True(legacyInfo.SavedAtUtc == new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+                        "legacy saved time");
+                    TestAssert.True(legacyInfo.LastSavedAtUtc == new DateTime(2026, 1, 2, 0, 0, 0, DateTimeKind.Utc),
+                        "legacy last saved time");
+                }
+            });
+
             TestRunner.Run("cli.rename_accepts_spaces_in_names", () =>
             {
                 using (FakeOpenAiServer server = new FakeOpenAiServer())

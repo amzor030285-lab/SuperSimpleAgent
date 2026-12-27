@@ -2,6 +2,7 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -380,28 +381,134 @@ public static class SessionStore
             }
             catch { }
 
-            try
-            {
-                string json = File.ReadAllText(file, Encoding.UTF8);
-                Envelope<object> envelope = JsonConvert.DeserializeObject<Envelope<object>>(json);
-                if (envelope != null)
-                {
-                    info.SavedAtUtc = envelope.SavedAtUtc;
-                    info.LastSavedAtUtc = envelope.LastSavedAtUtc;
-                    if (envelope.Messages != null)
-                        info.MessageCount = envelope.Messages.Count;
-                    info.Title = string.IsNullOrEmpty(envelope.Title)
-                        ? TitleFromRawJson(json)
-                        : envelope.Title;
-                }
-            }
-            catch { }
+            // Stream the header and count messages without materializing them:
+            // a full parse allocates every message (including inline base64
+            // images) just to show a row in the sidebar.
+            ReadHeaderAndCount(file, info);
 
             result.Add(info);
         }
 
         result.Sort((a, b) => EffectiveSavedAtUtc(b).CompareTo(EffectiveSavedAtUtc(a)));
         return result;
+    }
+
+    private static bool ReadHeaderAndCount(string path, SessionInfo info)
+    {
+        try
+        {
+            using (FileStream file = new FileStream(
+                path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (StreamReader stream = new StreamReader(file, Encoding.UTF8))
+            using (JsonTextReader reader = new JsonTextReader(stream))
+            {
+                if (!reader.Read() || reader.TokenType != JsonToken.StartObject)
+                    return false;
+
+                bool needTitleFallback = true;
+                while (reader.Read() && reader.TokenType == JsonToken.PropertyName)
+                {
+                    string property = reader.Value as string;
+                    if (property == "Title")
+                    {
+                        reader.Read();
+                        info.Title = reader.Value as string;
+                        needTitleFallback = string.IsNullOrEmpty(info.Title);
+                    }
+                    else if (property == "SavedAtUtc" || property == "LastSavedAtUtc")
+                    {
+                        reader.Read();
+                        DateTime when;
+                        if (reader.Value is DateTime)
+                            when = (DateTime)reader.Value;
+                        else
+                        {
+                            string raw = reader.Value as string;
+                            if (raw == null
+                                || !DateTime.TryParse(raw, CultureInfo.InvariantCulture,
+                                    DateTimeStyles.RoundtripKind, out when))
+                                continue;
+                        }
+                        if (property == "SavedAtUtc")
+                            info.SavedAtUtc = when;
+                        else
+                            info.LastSavedAtUtc = when;
+                    }
+                    else if (property == "Messages")
+                    {
+                        reader.Read();
+                        if (reader.TokenType != JsonToken.StartArray)
+                        {
+                            info.MessageCount = 0;
+                            return true;
+                        }
+                        int count = 0;
+                        string fallbackTitle = null;
+                        while (reader.Read() && reader.TokenType != JsonToken.EndArray)
+                        {
+                            if (reader.TokenType == JsonToken.StartObject)
+                            {
+                                count++;
+                                if (needTitleFallback && fallbackTitle == null)
+                                {
+                                    string role = null, userText = null, content = null;
+                                    while (reader.Read() && reader.TokenType == JsonToken.PropertyName)
+                                    {
+                                        string field = reader.Value as string;
+                                        reader.Read();
+                                        if (field == "Role")
+                                            role = reader.Value as string;
+                                        else if (field == "UserText")
+                                            userText = reader.Value as string;
+                                        else if (field == "Content")
+                                            content = reader.Value as string;
+                                        else if (reader.TokenType == JsonToken.StartObject
+                                            || reader.TokenType == JsonToken.StartArray)
+                                            reader.Skip();
+                                    }
+                                    if (!string.IsNullOrEmpty(role)
+                                        && string.Equals(role, "user", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        string rawText = !string.IsNullOrEmpty(userText) ? userText : content;
+                                        if (!string.IsNullOrEmpty(rawText))
+                                        {
+                                            int paragraph = rawText.IndexOf("\n\n", StringComparison.Ordinal);
+                                            if (paragraph > 0)
+                                                rawText = rawText.Substring(0, paragraph);
+                                            string candidate = MakeTitle(rawText);
+                                            if (!string.IsNullOrEmpty(candidate)
+                                                && !candidate.StartsWith(SummaryMarker, StringComparison.Ordinal))
+                                                fallbackTitle = candidate;
+                                        }
+                                    }
+                                }
+                            }
+                            else if (reader.TokenType == JsonToken.StartObject
+                                || reader.TokenType == JsonToken.StartArray)
+                            {
+                                reader.Skip();
+                            }
+                        }
+                        info.MessageCount = count;
+                        if (fallbackTitle != null)
+                            info.Title = fallbackTitle;
+                        return true;
+                    }
+                    else
+                    {
+                        reader.Read();
+                        if (reader.TokenType == JsonToken.StartObject
+                            || reader.TokenType == JsonToken.StartArray)
+                            reader.Skip();
+                    }
+                }
+                return true;
+            }
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>Most recent write time; falls back to the stable header time for old files.</summary>
