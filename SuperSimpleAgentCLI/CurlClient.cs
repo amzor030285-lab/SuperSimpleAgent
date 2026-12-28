@@ -112,6 +112,30 @@ namespace SuperSimpleAgentCLI
             public bool AbortKilled;
         }
 
+        private static string Quote(string value)
+        {
+            return "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"")
+                .Replace("\r", "\\r").Replace("\n", "\\n") + "\"";
+        }
+
+        private static Thread StartPipeWriter(NamedPipeServerStream pipe, byte[] bytes)
+        {
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    pipe.WaitForConnection();
+                    pipe.Write(bytes, 0, bytes.Length);
+                    pipe.Flush();
+                    pipe.Close();
+                }
+                catch { }
+            });
+            thread.IsBackground = true;
+            thread.Start();
+            return thread;
+        }
+
         private static Thread StartStderrReader(Process process, Action<string> onComplete)
         {
             Thread errThread = new Thread(() =>
@@ -144,19 +168,28 @@ namespace SuperSimpleAgentCLI
             };
 
             string pipeName = "llmcurl_" + Guid.NewGuid().ToString("N");
+            string configPipeName = "llmcurlcfg_" + Guid.NewGuid().ToString("N");
             byte[] jsonBytes = Encoding.UTF8.GetBytes(payload.ToString(Formatting.None));
+            // Headers (including the bearer token) go through a --config pipe,
+            // never the command line: a key visible in a process list is a leak.
+            // -S surfaces curl errors in stderr and -f makes HTTP >= 400 exit
+            // non-zero instead of a "successful" empty SSE parse.
+            byte[] configBytes = Encoding.UTF8.GetBytes(
+                "header = " + Quote("Content-Type: application/json") + "\n"
+                + (string.IsNullOrEmpty(apiKey) ? "" : "header = " + Quote("Authorization: Bearer " + apiKey) + "\n"));
 
             using (NamedPipeServerStream pipeServer = new NamedPipeServerStream(
                 pipeName, PipeDirection.Out, 1, PipeTransmissionMode.Byte))
+            using (NamedPipeServerStream configPipe = new NamedPipeServerStream(
+                configPipeName, PipeDirection.Out, 1, PipeTransmissionMode.Byte))
             {
-                string args = "-s"
+                string args = "-sS -f"
                     + (noBuffer ? " -N" : "")
                     + TlsCurlFallback.CacertFlag()
                     + (connectTimeoutSeconds > 0 ? " --connect-timeout " + connectTimeoutSeconds : "")
                     + (maxTimeSeconds > 0 ? " --max-time " + maxTimeSeconds : "")
+                    + " --config \"\\\\.\\pipe\\" + configPipeName + "\""
                     + " -X POST"
-                    + " -H \"Content-Type: application/json\""
-                    + (string.IsNullOrEmpty(apiKey) ? "" : " -H \"Authorization: Bearer " + apiKey + "\"")
                     + " --data-binary \"@\\\\.\\pipe\\" + pipeName + "\""
                     + " \"" + fullUrl + "\"";
 
@@ -174,19 +207,8 @@ namespace SuperSimpleAgentCLI
 
                 using (Process process = Process.Start(psi))
                 {
-                    Thread pipeThread = new Thread(() =>
-                    {
-                        try
-                        {
-                            pipeServer.WaitForConnection();
-                            pipeServer.Write(jsonBytes, 0, jsonBytes.Length);
-                            pipeServer.Flush();
-                            pipeServer.Close();
-                        }
-                        catch { }
-                    });
-                    pipeThread.IsBackground = true;
-                    pipeThread.Start();
+                    Thread pipeThread = StartPipeWriter(pipeServer, jsonBytes);
+                    Thread configThread = StartPipeWriter(configPipe, configBytes);
 
                     int finished = 0;
                     int killKind = 0; // 1 = stall, 2 = user abort
@@ -244,6 +266,7 @@ namespace SuperSimpleAgentCLI
                     }
 
                     pipeThread.Join(5000);
+                    configThread.Join(5000);
                     process.WaitForExit();
                     outcome.ExitCode = process.ExitCode;
                     if (killKind == 1) outcome.StallKilled = true;

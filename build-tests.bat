@@ -123,6 +123,8 @@ call :CopyIfExists "%ROOT%deps\curl.exe" "%TESTBUILD%\SuperSimpleAgentCLI.Tests\
 
 call :CopyIfExists "%ROOT%deps\curl-ca-bundle.crt" "%TESTBUILD%\SuperSimpleAgentCLI.Tests\curl-ca-bundle.crt"
 
+call :CopyIfExists "%ROOT%deps\curl.exe" "%TESTBUILD%\SuperSimpleAgentGUI.Tests\curl.exe"
+
 call :CopyIfExists "%ROOT%deps\curl-ca-bundle.crt" "%TESTBUILD%\SuperSimpleAgentGUI.Tests\curl-ca-bundle.crt"
 
 

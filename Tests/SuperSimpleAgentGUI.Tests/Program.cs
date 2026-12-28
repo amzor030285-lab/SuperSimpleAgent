@@ -1,4 +1,5 @@
 using SuperSimpleAgentGUI;
+using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -1701,6 +1702,87 @@ namespace SuperSimpleAgentGUI.Tests
 
                     TestAssert.Equal("1", new ConfigHandler(iniPath).GetConfigValue("autoreviewenabled"),
                         "saved as enabled again");
+                }
+            });
+
+            TestRunner.Run("gui.mcp_options_page", () =>
+            {
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageGuiWorkspace())
+                {
+                    WriteGuiIni(ws.Path, server.BaseUrl);
+                    string mcpPath = Path.Combine(ws.Path, "mcp.json");
+                    try
+                    {
+                        using (GuiDriver gui = new GuiDriver(ws.Path))
+                        {
+                            gui.WaitUntilReady(30000);
+                            gui.ClickMainButton("optionsButton");
+                            gui.SelectListItemInWindow("Options", "CategoryListBox", "MCP", 10000);
+                            gui.ClickButtonInWindow("Options", "mcpAddButton", 10000);
+                            gui.SetTextBoxInWindow("Options", "mcpName", "GuiTestSrv", 10000);
+                            gui.SelectComboItemInWindow("Options", "mcpTransport", "stdio", 10000);
+                            gui.SetTextBoxInWindow("Options", "mcpCommand", @"C:\dummy\server.exe", 10000);
+                            gui.ClickButtonInWindow("Options", "optionsOkButton", 10000);
+                            gui.WaitForDialogClosed("Options", 10000);
+                        }
+                        TestAssert.True(File.Exists(mcpPath), "Options save wrote mcp.json");
+                        var saved = JObject.Parse(File.ReadAllText(mcpPath));
+                        TestAssert.Equal(@"C:\dummy\server.exe",
+                            (string)saved["mcpServers"]["GuiTestSrv"]["command"], "server saved");
+                        TestAssert.True(saved["mcpServers"]["GuiTestSrv"]["type"] == null,
+                            "stdio entry stays portable");
+                    }
+                    finally
+                    {
+                        if (File.Exists(mcpPath)) File.Delete(mcpPath);
+                        if (File.Exists(Path.Combine(ws.Path, "mcp-oauth-tokens.json")))
+                            File.Delete(Path.Combine(ws.Path, "mcp-oauth-tokens.json"));
+                        string mcpDir = Path.Combine(ws.Path, "MCP");
+                        if (Directory.Exists(mcpDir)) Directory.Delete(mcpDir, true);
+                    }
+                }
+            });
+
+            TestRunner.Run("gui.mcp_tools_appear", () =>
+            {
+                using (FakeOpenAiServer server = new FakeOpenAiServer())
+                using (TempWorkspace ws = PackageGuiWorkspace())
+                {
+                    WriteGuiIni(ws.Path, server.BaseUrl);
+                    string mcpPath = Path.Combine(ws.Path, "mcp.json");
+                    try
+                    {
+                        var settings = new McpSettings(ws.Path);
+                        var srv = new McpServer { Name = "GuiCacheSrv", Transport = "stdio",
+                            Command = @"C:\dummy\server.exe" };
+                        srv.Validate(ws.Path);
+                        settings.Servers.Add(srv);
+                        settings.Save();
+                        Directory.CreateDirectory(Path.GetDirectoryName(srv.CachePath));
+                        File.WriteAllText(srv.CachePath,
+                            "{\"name\":\"GuiCacheSrv\",\"tools\":[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}}]}",
+                            Encoding.UTF8);
+                        using (GuiDriver gui = new GuiDriver(ws.Path))
+                        {
+                            gui.WaitUntilReady(30000);
+                            gui.ClickMainButton("optionsButton");
+                            gui.SelectListItemInWindow("Options", "CategoryListBox", "Tools", 10000);
+                            var names = gui.ListItemNamesInWindow("Options", "ToolsListBox", 10000);
+                            TestAssert.True(names.Contains("GuiCacheSrv/search"),
+                                "cached MCP tool listed on the Tools page");
+                            gui.ClickButtonInWindow("Options", "optionsCancelButton", 10000);
+                            gui.WaitForDialogClosed("Options", 10000);
+                        }
+                    }
+                    finally
+                    {
+                        if (File.Exists(mcpPath)) File.Delete(mcpPath);
+                        if (File.Exists(Path.Combine(ws.Path, "mcp-oauth-tokens.json")))
+                            File.Delete(Path.Combine(ws.Path, "mcp-oauth-tokens.json"));
+                        string mcpDir = Path.Combine(ws.Path, "MCP");
+                        if (Directory.Exists(mcpDir)) Directory.Delete(mcpDir, true);
+                    }
                 }
             });
 

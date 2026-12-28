@@ -9,7 +9,7 @@ using System.Threading.Tasks;
 
 namespace SuperSimpleAgentCLI
 {
-    public class ToolRegistry
+    public class ToolRegistry : IDisposable
     {
         public class ToolCall
         {
@@ -34,12 +34,17 @@ namespace SuperSimpleAgentCLI
             public JObject Items;
         }
 
-        public struct ToolDefinition
+        internal struct ToolDefinition
         {
             public string Name;
             public string Description;
             public List<ToolParameterInfo> Parameters;
             public string ExecutablePath;
+            // MCP tools: Server is set, ExecutablePath stays null, and Schema
+            // carries the server's inputSchema verbatim.
+            public McpServer Server;
+            public JObject Schema;
+            public string RemoteName;
         }
 
         private readonly Dictionary<string, ToolDefinition> Tools = new Dictionary<string, ToolDefinition>(StringComparer.OrdinalIgnoreCase);
@@ -60,7 +65,10 @@ namespace SuperSimpleAgentCLI
         // The literals are the configured API keys: no pattern can recognise them,
         // but they are exactly the values that must not reach a third-party API.
         private readonly bool redactSecrets;
-        private readonly string[] literalSecrets;
+        private readonly string[] iniSecrets;
+        // MCP secrets (bearer/clientSecret, OAuth tokens) refresh mid-session,
+        // so they are re-collected before every redaction, not cached.
+        private volatile string[] literalSecrets;
 
         /// <summary>
         /// True while the read-only plan mode is selected. Toggled by /plan and by
@@ -72,7 +80,8 @@ namespace SuperSimpleAgentCLI
         {
             this.config = config;
             redactSecrets = config.GetConfigInt("redactsecrets", 1) != 0;
-            literalSecrets = CollectConfiguredSecrets(config);
+            iniSecrets = CollectConfiguredSecrets(config);
+            literalSecrets = iniSecrets;
         }
 
         /// <summary>
@@ -93,15 +102,75 @@ namespace SuperSimpleAgentCLI
         }
 
         /// <summary>
+        /// Re-collects MCP secrets (bearer/clientSecret from mcp.json and OAuth
+        /// tokens from the token store, both unprotected) so a token refreshed
+        /// during a long session is masked on the next tool call.
+        /// </summary>
+        private void RefreshMcpSecrets()
+        {
+            List<string> values = new List<string>(iniSecrets ?? new string[0]);
+            try
+            {
+                foreach (var server in new McpConfig(AppDomain.CurrentDomain.BaseDirectory).Servers)
+                {
+                    AddSecret(values, server.Bearer);
+                    AddSecret(values, server.ClientSecret);
+                }
+            }
+            catch { }
+            try
+            {
+                string storePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "mcp-oauth-tokens.json");
+                if (File.Exists(storePath))
+                {
+                    foreach (JProperty entry in JObject.Parse(File.ReadAllText(storePath, Encoding.UTF8)).Properties())
+                    {
+                        JObject saved = entry.Value as JObject;
+                        if (saved == null) continue;
+                        AddSecret(values, SecretProtector.Unprotect((string)saved["access_token"]));
+                        AddSecret(values, SecretProtector.Unprotect((string)saved["refresh_token"]));
+                    }
+                }
+            }
+            catch { }
+            literalSecrets = values.ToArray();
+        }
+
+        private static void AddSecret(List<string> values, string value)
+        {
+            if (!string.IsNullOrEmpty(value) && value.Trim().Length >= 12
+                && !SecretProtector.IsProtected(value))
+                values.Add(value);
+        }
+
+        /// <summary>
         /// Masks credentials in tool output before it enters the conversation, and
         /// therefore before it reaches the API request, the session file and the
-        /// transcript shown in the GUI.
+        /// transcript shown in the GUI. MCP results refresh the secret set first,
+        /// because OAuth tokens can rotate mid-session.
         /// </summary>
-        private string RedactSecrets(string text)
+        private string RedactSecrets(string text, bool mcp = false)
         {
             if (!redactSecrets || string.IsNullOrEmpty(text))
                 return text;
+            if (mcp) RefreshMcpSecrets();
             return SecretRedactor.Redact(text, literalSecrets);
+        }
+
+        // Live MCP connections, one per server (stdio processes stay open
+        // between calls so a session is not re-established every time).
+        private readonly Dictionary<McpServer, McpClient> connections =
+            new Dictionary<McpServer, McpClient>();
+
+        public void Dispose()
+        {
+            CloseConnections();
+        }
+
+        internal void CloseConnections()
+        {
+            foreach (var client in connections.Values) client.Dispose();
+            connections.Clear();
         }
 
         /// <summary>
@@ -112,6 +181,7 @@ namespace SuperSimpleAgentCLI
             Tools.Clear();
             contextInjectorsByExecutable.Clear();
             optionDefaultsByExecutable.Clear();
+            CloseConnections();
         }
 
         /// <summary>
@@ -132,6 +202,65 @@ namespace SuperSimpleAgentCLI
                     Console.Error.WriteLine(
                         "Skipping tool manifest '" + jsonFile + "': " + ex.Message);
                 }
+            }
+            LoadMcpTools();
+        }
+
+        private void LoadMcpTools()
+        {
+            try
+            {
+                List<string> enabled = config.GetConfigList("tools");
+                foreach (var server in new McpConfig(AppDomain.CurrentDomain.BaseDirectory).Servers)
+                {
+                    if (!enabled.Exists(n => n.StartsWith(server.Name + "__", StringComparison.OrdinalIgnoreCase)))
+                        continue;
+                    try
+                    {
+                        JArray tools = server.Cached();
+                        if (tools == null) tools = new JArray();
+                        if (tools.Count == 0)
+                        {
+                            var discovery = new McpClient(server);
+                            tools = discovery.Run(30, discovery.Discover);
+                            connections[server] = discovery;
+                        }
+                        foreach (JToken token in tools)
+                        {
+                            // Cached entries get the same validation Discover
+                            // enforces, so a hand-edited cache cannot smuggle
+                            // an invalid name or a missing inputSchema.
+                            JObject tool = token as JObject;
+                            if (tool == null) continue;
+                            string remote = tool["name"] as JValue == null ? null
+                                : (tool["name"] as JValue).Value as string;
+                            if (string.IsNullOrWhiteSpace(remote) || remote.IndexOfAny(new[] { '\r', '\n', '/' }) >= 0 ||
+                                !(tool["inputSchema"] is JObject))
+                                continue;
+                            string id = server.ToolId(remote);
+                            if (Tools.ContainsKey(id)) continue;
+                            string description = tool["description"] as JValue == null ? null
+                                : (tool["description"] as JValue).Value as string;
+                            Tools[id] = new ToolDefinition
+                            {
+                                Name = id,
+                                RemoteName = remote,
+                                Server = server,
+                                Schema = tool["inputSchema"] as JObject,
+                                Description = description ?? remote,
+                                Parameters = new List<ToolParameterInfo>()
+                            };
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine("MCP " + server.Name + ": " + ex.Message);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                Console.Error.WriteLine("Check the MCP server definitions in mcp.json.");
             }
         }
 
@@ -249,34 +378,46 @@ namespace SuperSimpleAgentCLI
 
                 // Plan mode hides state-changing tools from the model entirely, so
                 // it never plans around them. ExecuteToolCall still refuses them -
-                // this is the second of the two layers, not the only one.
-                if (planModeActive && PlanMode.IsForbiddenTool(toolName))
+                // this is the second of the two layers, not the only one. MCP tools
+                // are hidden too: an MCP call can change state, and the refusal
+                // layer (EvaluatePlanMode) covers the direct-call case.
+                if (planModeActive && (PlanMode.IsForbiddenTool(toolName) || def.Server != null))
                     continue;
 
-                JObject props = new JObject();
-                JArray required = new JArray();
-
-                foreach (var param in def.Parameters)
+                JObject parameters;
+                JObject props = null;
+                if (def.Schema != null)
                 {
-                    JObject propObj = new JObject
-                    {
-                        ["type"] = param.Type,
-                        ["description"] = param.Description
-                    };
-                    if (param.Items != null)
-                        propObj["items"] = param.Items;
-                    props[param.Name] = propObj;
-
-                    if (param.Required)
-                        required.Add(param.Name);
+                    // MCP tools carry the server's inputSchema verbatim.
+                    parameters = def.Schema;
                 }
-
-                JObject parameters = new JObject
+                else
                 {
-                    ["type"] = "object",
-                    ["properties"] = props,
-                    ["required"] = required
-                };
+                    props = new JObject();
+                    JArray required = new JArray();
+
+                    foreach (var param in def.Parameters)
+                    {
+                        JObject propObj = new JObject
+                        {
+                            ["type"] = param.Type,
+                            ["description"] = param.Description
+                        };
+                        if (param.Items != null)
+                            propObj["items"] = param.Items;
+                        props[param.Name] = propObj;
+
+                        if (param.Required)
+                            required.Add(param.Name);
+                    }
+
+                    parameters = new JObject
+                    {
+                        ["type"] = "object",
+                        ["properties"] = props,
+                        ["required"] = required
+                    };
+                }
 
                 JObject func = new JObject
                 {
@@ -544,6 +685,15 @@ namespace SuperSimpleAgentCLI
         /// <returns>Refusal text to hand back to the model, or null when allowed.</returns>
         private string EvaluatePlanMode(string toolName, string arguments, ToolDefinition def)
         {
+            // MCP calls can change state; hiding them from the schema is not
+            // enough - a direct call must be refused here too.
+            if (def.Server != null)
+            {
+                return PlanMode.FormatRefusal(
+                    toolName,
+                    "It is an MCP tool, so plan mode refuses it.");
+            }
+
             if (PlanMode.IsForbiddenTool(toolName))
             {
                 return PlanMode.FormatRefusal(
@@ -629,13 +779,20 @@ namespace SuperSimpleAgentCLI
                 }
             }
 
+            // Determine per-tool timeout from config (key: tooltimeout.<toolname>)
+            int timeoutSecs = config.GetConfigInt("tooltimeout." + toolName.ToLowerInvariant(), 0);
+            if (def.Server != null)
+            {
+                ExecuteMcp(def, arguments, timeoutSecs, out toolContent, out exitCode,
+                    out imageBase64, out imageMime);
+                return;
+            }
+
             try
             {
                 string stdinData = BuildStdinPayload(def.ExecutablePath, arguments);
                 ProcessStartInfo psi = BuildToolProcessInfo(def.ExecutablePath, toolName);
 
-                // Determine per-tool timeout from config (key: tooltimeout.<toolname>)
-                int timeoutSecs = config.GetConfigInt("tooltimeout." + toolName.ToLowerInvariant(), 0);
                 int timeoutMs = timeoutSecs > 0 ? timeoutSecs * 1000 : 0;
 
                 IntPtr job = IntPtr.Zero;
@@ -715,6 +872,149 @@ namespace SuperSimpleAgentCLI
                 exitCode = -1;
                 toolContent = FormatCommandResult(toolName, "error: " + ex.Message, exitCode);
             }
+        }
+
+        private void ExecuteMcp(ToolDefinition def, string arguments, int seconds,
+            out string toolContent, out int exitCode, out string imageBase64, out string imageMime)
+        {
+            toolContent = "";
+            exitCode = 0;
+            imageBase64 = null;
+            imageMime = null;
+
+            // MCP calls default to 30 s when no tooltimeout is set: unlike a
+            // process tool, an unbounded Run would hang forever.
+            if (seconds <= 0) seconds = 30;
+
+            McpClient client;
+            bool connect = !connections.TryGetValue(def.Server, out client);
+            if (connect)
+            {
+                client = new McpClient(def.Server);
+                connections[def.Server] = client;
+            }
+            JObject reply = null;
+            try
+            {
+                AbortSupport.RegisterMcpClient(client);
+                // A STOPTOOL arriving before registration must not be lost:
+                // the process-tool path polls the flag after registering.
+                if (AbortSupport.ToolAbortRequested)
+                {
+                    connections.Remove(def.Server);
+                    try { client.Dispose(); } catch { }
+                    AbortSupport.UnregisterMcpClient();
+                    exitCode = -1;
+                    toolContent = FormatCommandResult(def.Name,
+                        "error: tool call was cancelled by the user.", exitCode);
+                    return;
+                }
+                reply = client.Run(seconds, () => {
+                    if (connect) client.Discover();
+                    return client.Call(def.RemoteName, arguments);
+                });
+            }
+            catch (Exception ex)
+            {
+                // A failed or aborted client must not stay in connections:
+                // the next call would hit a disposed session forever.
+                connections.Remove(def.Server);
+                try { client.Dispose(); } catch { }
+                AbortSupport.UnregisterMcpClient();
+                exitCode = -1;
+                toolContent = FormatCommandResult(def.Name, "error: " + RedactSecrets(ex.Message, true), exitCode);
+                return;
+            }
+            finally
+            {
+                AbortSupport.UnregisterMcpClient();
+            }
+
+            try
+            {
+                var text = new StringBuilder();
+                foreach (JToken token in reply["content"] as JArray ?? new JArray())
+                {
+                    JObject block = token as JObject;
+                    if (block == null) continue;
+                    JValue typeValue = block["type"] as JValue;
+                    string type = typeValue == null ? null : typeValue.Value as string;
+                    if (type == "text")
+                    {
+                        JValue textValue = block["text"] as JValue;
+                        string value = textValue == null ? null : textValue.Value as string;
+                        if (value != null) text.AppendLine(value);
+                    }
+                    else if (type == "image" && imageBase64 == null)
+                    {
+                        JValue dataValue = block["data"] as JValue;
+                        JValue mimeValue = block["mimeType"] as JValue;
+                        imageBase64 = dataValue == null ? null : dataValue.Value as string;
+                        imageMime = mimeValue == null ? null : mimeValue.Value as string;
+                    }
+                }
+                if (reply["structuredContent"] != null)
+                {
+                    string json = reply["structuredContent"].ToString(Newtonsoft.Json.Formatting.None);
+                    if (text.ToString().Trim() != json) text.AppendLine(json);
+                }
+                exitCode = (bool?)reply["isError"] == true ? 1 : 0;
+                // MCP results bypass the per-tool caps of process tools, so cap
+                // them here the same way: head + tail kept, the full (already
+                // redacted) text offloaded to a temp file readable in parts.
+                toolContent = FormatCommandResult(def.Name,
+                    CapMcpOutput(RedactSecrets(text.ToString(), true), def.Name), exitCode);
+            }
+            catch (Exception ex)
+            {
+                // A malformed result is a tool error, not a crash.
+                exitCode = -1;
+                toolContent = FormatCommandResult(def.Name, "error: " + RedactSecrets(ex.Message, true), exitCode);
+            }
+        }
+
+        // Same shape as ToolHelper.CapProcessOutput (head + tail, full text
+        // offloaded to %TEMP%\webtools-offload for read_file with offset),
+        // except the limit is configurable via mcpmaxoutputlength.
+        private string CapMcpOutput(string text, string toolName)
+        {
+            int max = config.GetConfigInt("mcpmaxoutputlength", 20000);
+            if (max <= 0 || string.IsNullOrEmpty(text) || text.Length <= max)
+                return text;
+            int headChars = (int)Math.Min(12000L, (long)max * 2 / 3);
+            int tailChars = Math.Min(6000, max - headChars);
+            string offloadPath = OffloadMcpOutput(text, toolName);
+            string pathHint = offloadPath != null
+                ? " Full output saved to " + offloadPath + " - read it in parts with the read_file tool (offset)."
+                : "";
+            return text.Substring(0, headChars)
+                + "\n[... " + (text.Length - headChars - tailChars) + " characters omitted: output exceeded the " + max + " character limit." + pathHint + "]\n"
+                + text.Substring(text.Length - tailChars);
+        }
+
+        private static string OffloadMcpOutput(string text, string toolName)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            try
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "webtools-offload");
+                Directory.CreateDirectory(dir);
+                DateTime cutoff = DateTime.UtcNow.AddDays(-7);
+                foreach (string f in Directory.GetFiles(dir))
+                {
+                    try { if (File.GetLastWriteTimeUtc(f) < cutoff) File.Delete(f); } catch { }
+                }
+                int pid;
+                using (Process self = Process.GetCurrentProcess()) pid = self.Id;
+                string token = System.Text.RegularExpressions.Regex.Replace(
+                    (toolName ?? "").Trim(), @"[^a-zA-Z0-9_.-]", "_");
+                if (token.Length == 0) token = "tool";
+                string file = Path.Combine(dir, token + "-" + pid + "-"
+                    + DateTime.Now.ToString("HHmmssfff") + ".txt");
+                File.WriteAllText(file, text, new UTF8Encoding(false));
+                return file;
+            }
+            catch { return null; }
         }
 
         /// <summary>

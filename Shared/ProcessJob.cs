@@ -1,8 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 
-namespace SuperSimpleAgentCLI
-{
+
     /// <summary>
     /// Confines every tool process to a job object so cancel/timeout kills the
     /// whole process tree (cmd, curl, 7za, python, ...) instead of just the tool.
@@ -190,4 +189,3 @@ namespace SuperSimpleAgentCLI
             catch { }
         }
     }
-}

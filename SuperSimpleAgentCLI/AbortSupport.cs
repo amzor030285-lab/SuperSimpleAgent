@@ -29,6 +29,7 @@ namespace SuperSimpleAgentCLI
         private static volatile HttpWebRequest currentRequest;
         private static volatile Process currentToolProcess;
         private static volatile IntPtr currentToolJob;
+        private static volatile McpClient currentMcpClient;
 
         public static void RegisterRequest(HttpWebRequest request)
         {
@@ -60,6 +61,19 @@ namespace SuperSimpleAgentCLI
             ToolAbortRequested = false;
         }
 
+        /// <summary>Registers the running MCP client so RequestToolAbort can dispose it.</summary>
+        public static void RegisterMcpClient(McpClient client)
+        {
+            currentMcpClient = client;
+        }
+
+        /// <summary>Drops the MCP registration and clears the one-shot cancel flag.</summary>
+        public static void UnregisterMcpClient()
+        {
+            currentMcpClient = null;
+            ToolAbortRequested = false;
+        }
+
         /// <summary>Requests cancellation of the running tool: one-shot flag plus kill of the process tree.</summary>
         public static void RequestToolAbort()
         {
@@ -69,6 +83,12 @@ namespace SuperSimpleAgentCLI
             if (process != null)
             {
                 try { process.Kill(); }
+                catch { }
+            }
+            McpClient client = currentMcpClient;
+            if (client != null)
+            {
+                try { client.Dispose(); }
                 catch { }
             }
         }
@@ -105,6 +125,7 @@ namespace SuperSimpleAgentCLI
             currentRequest = null;
             currentToolProcess = null;
             currentToolJob = IntPtr.Zero;
+            currentMcpClient = null;
         }
     }
 }

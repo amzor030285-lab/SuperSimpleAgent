@@ -30,6 +30,7 @@ This fork maintains its own version series (starting at 1.0.0), independent of u
 -   **Encrypted Settings** - API keys are stored on disk protected with Windows DPAPI instead of plain text.
 -   **Bounded Execution** - File reads and process output are capped so a single huge result cannot exhaust memory, and every tool runs in a Windows job object so cancel or timeout kills the whole process tree, not just the direct child.
 -   **Tools** - A modular, extensible tool system is available. For information about the included tools, see [Tools](#tools).
+-   **MCP Servers** - External [Model Context Protocol](https://modelcontextprotocol.io/) servers can be configured in `mcp.json` beside the executables (see [MCP Servers](#mcp-servers)). Their tools appear in the model alongside the built-in ones as `Server__tool`, are discovered once and cached in an `MCP` folder, and can be enabled or given a timeout just like built-in tools. Stdio servers run as local executables; Streamable HTTP servers use HTTPS (loopback HTTP is allowed) with a bearer token or OAuth 2.0 (PKCE) login, and on Windows XP the HTTP transport falls back to the bundled `curl.exe`.
 
 ## Requirements
 
@@ -134,7 +135,8 @@ On first use, if `LLMSettings.ini` does not exist, the GUI setup wizard creates 
 -   `autoreviewtimeoutms`: Milliseconds the reviewer may take before falling back to a human prompt (default `30000`; values below `1000` are clamped to `1000`)
 -   `autoreviewmaxdenials`: Consecutive reviewer denials before escalating to a human (default `3`; `0` = never escalate)
 -   `autoreviewmodel`: Model for reviewer calls (empty = the main `model` on the same endpoint)
--   `tooltimeout.<toolname>`: Timeout for a tool call in seconds
+-   `tooltimeout.<toolname>`: Timeout for a tool call in seconds. For MCP tools the name is the `Server__tool` id; when unset or `0`, an MCP call defaults to 30 seconds (unlike built-in tools, an unbounded MCP call would hang forever)
+-   `mcpmaxoutputlength`: Maximum characters of an MCP tool's text result before it is capped head+tail with a marker and the full text is offloaded to a temp file readable in parts with `read_file` (offset), exactly like process tools (default `20000`; `0` = no limit)
 -   `redactsecrets`: Mask credentials in tool output before the output reaches the model. Provider keys (OpenAI/Anthropic, AWS, GitHub, GitLab, Slack, Google, Stripe, Hugging Face, npm), JWTs, `Bearer` tokens, PEM private key blocks, `api_key = ...`-style assignments and the password part of a URL are replaced with a `[REDACTED:<kind>]` marker; the API keys configured in `LLMSettings.ini` are masked as well, since no pattern can recognise them. The masked text is what the model sees, what the session file stores and what the API request carries, so a secret read from a file does not travel to a third-party endpoint (default `1`, on; `0` = off)
 -   `jevbaseurl`: Full URL of a System One decision endpoint (`/v1/systemone`), e.g. `http://127.0.0.1:11434/v1/systemone` for an Ollama decision model (`ollama pull nimble`) or `http://127.0.0.1:8080/v1/systemone` for a llama.cpp decision model. When set, a small decision model answers the tool-approval question before the human does: an explicit `allow` runs the call without prompting (shown as `[tool auto allowed, confidence 0.97]`); a `confirm` in `auto` mode is handed back to the model for up to `jevretrylimit` rewrites (see below) and then to the human; any other answer, a produced error, or a failed request falls back to the normal approval prompt. The request carries the tool name, description and arguments, the workspace root, the user's request (`goal`), and the last few messages, so the gate judges the call against what was actually asked and where it would run. In every mode a disabled tool call skips the gate, `plan` mode keeps refusing calls at the registry level, and the safety guard still screens the calls it screened before, so the gate never bypasses it (default empty, off)
 -   `jevmodel`: Model name sent to the decision endpoint (e.g. the decision model's name in llama.cpp router mode; default empty, the endpoint's default)
@@ -146,6 +148,34 @@ On first use, if `LLMSettings.ini` does not exist, the GUI setup wizard creates 
 -   `jevretrylimit`: In `auto` mode, how many times a call the gate declined (`confirm`) is handed back to the model to be rewritten into a narrower, safer variant before the human is asked (default `3`; `0` = ask the human at once, the old behaviour). A retry never executes the declined call: the model receives an error result and the next call is screened again from scratch. An identical repeat skips the remaining budget, and a gate that did not answer (dead endpoint, malformed reply, unknown choice) is never retried - it falls straight through to the human prompt. Shown as `Auto-mode retries after the gate declines a call` in `Options` -> `System`
 
 Tool-specific configuration options for the included tools are available in the [Tools](#tools) section.
+
+## MCP Servers
+
+External MCP servers are configured in `mcp.json` beside the executables (the GUI's Options -> **MCP** page edits it; hand-editing is also supported). Servers are keyed by name under `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "LocalTools": {
+      "command": "C:\\tools\\mcp-server.exe",
+      "args": ["--flag"],
+      "env": { "API_KEY": "value" }
+    },
+    "RemoteTools": {
+      "type": "http",
+      "url": "https://example.org/mcp",
+      "headers": { "X-Api-Key": "value" },
+      "bearer": "token"
+    }
+  }
+}
+```
+
+-   A server with a `command` (no `type`/`url`) is a **stdio** server: an executable run with the given `args` and `env` environment variables. A server with a `url` is a **Streamable HTTP** server; only HTTPS is accepted (plain HTTP is allowed for loopback addresses only).
+-   Remote servers authenticate with a `bearer` token, or with OAuth 2.0 when `"oauth": true` (plus optional `clientId`, `clientSecret`, `scope`, `callbackPort`). When OAuth is on, a bearer token is ignored. The GUI's MCP page has an Authenticate button that runs the browser login (PKCE) and stores the tokens; OAuth takes precedence over a stored bearer token.
+-   Discovered tools are cached in an `MCP` folder beside the executables, keyed by the server's configuration, so later launches reuse them without reconnecting. A server's tools appear to the model as `Server__tool` (the server name, a `__` separator, and the tool name, hashed when it would exceed 64 characters) and are enabled through the usual `tools` list; `tooltimeout.Server__tool` sets their timeout (30 seconds when unset).
+-   MCP tools are hidden in plan mode and refused there, because a call can change state. The GUI's MCP page lists servers, edits them, and has a Test/Refresh button that reconnects and re-discovers tools.
+-   Secrets written by the GUI (`bearer`, `clientSecret`, and OAuth tokens in `mcp-oauth-tokens.json`) are DPAPI-protected on disk; hand-edited plaintext values are accepted and read as-is. `env` and `headers` stay plaintext - they are trusted exactly like `mcp.json` itself.
 
 ## Usage
 

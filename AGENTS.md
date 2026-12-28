@@ -180,7 +180,7 @@ undocumented.
 - `SessionStore.Save` is idempotent: saving content identical to the file on disk
   (messages + title) skips the write, so sidebar dates do not move without a real
   change. New file writes follow the same temp-file + `File.Replace` atomic pattern
-  (`SessionStore` lines 446–479); a failed write must not leave an orphan `.tmp`.
+  (`SessionStore.Rename` lines 554–590); a failed write must not leave an orphan `.tmp`.
 
 ## Test honesty
 - A live-network test proves "something answered", not which engine/parser worked.
@@ -194,12 +194,6 @@ undocumented.
 - Full `build-and-test.bat` takes ~12 min (GUI alone ~7.5 min). Run the targeted
   suite first (`TEST_FILTER` / `run-tests.bat [Suite]`), full run only before
   declaring done or committing.
-
-## Reviews
-- Reviews are done by subagents and by native `ocr` (open-code-review skill),
-  never local delegate mode. OCR provider: `my-glimmer` (`http://127.0.0.1:8080/v1`,
-  `Muse-Glimmer-1.5-30B`, `timeout_sec=3000`). Findings are fixed before commit;
-  a review that only reports is not finished work.
 
 ## Comparing against upstream
 `upstream` is the author's repository: `https://github.com/randomNinja64/SimpleLLMChat.git`.

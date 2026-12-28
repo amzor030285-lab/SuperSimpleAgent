@@ -127,6 +127,30 @@
     <Compile Include="..\Shared\CurlJsonPost.cs">
       <Link>Shared\CurlJsonPost.cs</Link>
     </Compile>
+    <Compile Include="..\Shared\AtomicFile.cs">
+      <Link>Shared\AtomicFile.cs</Link>
+    </Compile>
+    <Compile Include="..\Shared\McpConfig.cs">
+      <Link>Shared\McpConfig.cs</Link>
+    </Compile>
+    <Compile Include="..\Shared\McpServer.cs">
+      <Link>Shared\McpServer.cs</Link>
+    </Compile>
+    <Compile Include="..\Shared\McpSettings.cs">
+      <Link>Shared\McpSettings.cs</Link>
+    </Compile>
+    <Compile Include="..\Shared\McpClient.cs">
+      <Link>Shared\McpClient.cs</Link>
+    </Compile>
+    <Compile Include="..\Shared\McpHttp.cs">
+      <Link>Shared\McpHttp.cs</Link>
+    </Compile>
+    <Compile Include="..\Shared\McpOAuth.cs">
+      <Link>Shared\McpOAuth.cs</Link>
+    </Compile>
+    <Compile Include="..\Shared\WindowsCommandLine.cs">
+      <Link>Shared\WindowsCommandLine.cs</Link>
+    </Compile>
     <Compile Include="..\Shared\StatusPipe\StatusPipe.cs">
       <Link>Shared\StatusPipe\StatusPipe.cs</Link>
     </Compile>
@@ -138,7 +162,9 @@
     </Compile>
     <Compile Include="AbortSupport.cs" />
     <Compile Include="ControlPipeServer.cs" />
-    <Compile Include="ProcessJob.cs" />
+    <Compile Include="..\Shared\ProcessJob.cs">
+      <Link>Shared\ProcessJob.cs</Link>
+    </Compile>
   </ItemGroup>
   <ItemGroup>
     <None Include="app.config" />

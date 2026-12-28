@@ -30,6 +30,7 @@
             <ListBoxItem Content="System"/>
             <ListBoxItem Content="Workspace"/>
             <ListBoxItem Content="Tools"/>
+            <ListBoxItem Content="MCP"/>
         </ListBox>
 
         <!-- Right side: page panels stacked in same cell, shown by category selection -->
@@ -448,6 +449,87 @@
                             ToolTip="Open the workspace .ssa folder in Explorer"
                             Click="OpenStateFolderButton_Click"/>
 
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- MCP page -->
+            <ScrollViewer x:Name="McpPage" Margin="0,0,0,10" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+                <StackPanel Margin="8,0,8,0">
+                    <Label Content="MCP" FontWeight="Bold" FontSize="14"/>
+                    <Label Content="Server:"/>
+                    <DockPanel x:Name="McpServerRow" Height="23">
+                        <Button DockPanel.Dock="Right" Content="Test/Refresh Tools" Click="TestMcp"
+                                Visibility="{Binding Visibility, ElementName=McpForm}" Width="132" Margin="6,0,0,0"
+                                AutomationProperties.AutomationId="mcpTestButton"/>
+                        <Button x:Name="McpRemove" DockPanel.Dock="Right" Content="Remove" Click="RemoveMcp" Width="80"
+                                AutomationProperties.AutomationId="mcpRemoveButton"/>
+                        <Button DockPanel.Dock="Right" Content="Add" Click="AddMcp" Width="80" Margin="6,0"
+                                AutomationProperties.AutomationId="mcpAddButton"/>
+                        <ComboBox x:Name="McpList" SelectionChanged="SelectMcp"
+                                  AutomationProperties.AutomationId="mcpList"/>
+                    </DockPanel>
+                    <DockPanel x:Name="McpStatusRow" Margin="5,8,5,3" TextElement.Foreground="{DynamicResource LabelTextColorBrush}">
+                        <TextBlock Text="Status:" FontWeight="Bold" Margin="0,0,6,0"/>
+                        <TextBlock x:Name="McpStatus" TextWrapping="Wrap"
+                                   AutomationProperties.AutomationId="mcpStatus"/>
+                    </DockPanel>
+                    <StackPanel x:Name="McpForm" Visibility="Collapsed">
+                        <Label Content="Server name:"/>
+                        <TextBox x:Name="McpName" Height="23"
+                                 AutomationProperties.AutomationId="mcpName"/>
+                        <Label Content="Transport:"/>
+                        <ComboBox x:Name="McpTransport" Height="23" SelectedValuePath="Tag" SelectionChanged="McpVisibility"
+                                  AutomationProperties.AutomationId="mcpTransport">
+                            <ComboBoxItem Tag="http" Content="Streamable HTTP"/>
+                            <ComboBoxItem Tag="stdio" Content="stdio"/>
+                        </ComboBox>
+                        <StackPanel x:Name="McpLocal">
+                            <Label Content="Executable:"/>
+                            <DockPanel>
+                                <Button DockPanel.Dock="Right" Content="Browse..." Width="80" Height="23"
+                                        Margin="6,0,0,0" Click="BrowseMcpCommand"
+                                        AutomationProperties.AutomationId="mcpBrowseButton"/>
+                                <TextBox x:Name="McpCommand" Height="23"
+                                         AutomationProperties.AutomationId="mcpCommand"/>
+                            </DockPanel>
+                            <Label Content="Arguments (one per line):"/>
+                            <TextBox x:Name="McpArgs" AcceptsReturn="True" Height="72"
+                                     VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                                     AutomationProperties.AutomationId="mcpArgs"/>
+                            <Label Content="Environment (NAME=value per line):"/>
+                            <TextBox x:Name="McpEnv" AcceptsReturn="True" Height="72"
+                                     VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                                     AutomationProperties.AutomationId="mcpEnv"/>
+                        </StackPanel>
+                        <StackPanel x:Name="McpRemote">
+                            <Label Content="Server URL:"/>
+                            <TextBox x:Name="McpUrl" Height="23"
+                                     AutomationProperties.AutomationId="mcpUrl"/>
+                            <Label Content="Headers (Name: value per line):"/>
+                            <TextBox x:Name="McpHeaders" AcceptsReturn="True" Height="72"
+                                     VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                                     AutomationProperties.AutomationId="mcpHeaders"/>
+                            <Label Content="Authentication:"/>
+                            <ComboBox x:Name="McpAuth" Height="23" SelectionChanged="McpVisibility"
+                                      AutomationProperties.AutomationId="mcpAuth"/>
+                            <StackPanel x:Name="McpBearerPanel" Visibility="Collapsed">
+                                <Label Content="Bearer token:"/>
+                                <PasswordBox x:Name="McpBearer" Height="23"
+                                             AutomationProperties.AutomationId="mcpBearer"/>
+                            </StackPanel>
+                            <StackPanel x:Name="McpOAuthPanel" Visibility="Collapsed">
+                                <WrapPanel Margin="0,8">
+                                    <Button x:Name="McpAuthenticate" Content="Authenticate" Click="AuthenticateMcp" Width="100" Height="23"
+                                            AutomationProperties.AutomationId="mcpAuthenticateButton"/>
+                                    <Button x:Name="McpSignOut" Content="Sign out" Click="SignOutMcp"
+                                            IsEnabled="False" Width="80" Height="23" Margin="6,0"
+                                            AutomationProperties.AutomationId="mcpSignOutButton"/>
+                                    <TextBlock x:Name="McpAuthStatus" VerticalAlignment="Center"
+                                               AutomationProperties.AutomationId="mcpAuthStatus"/>
+                                </WrapPanel>
+                            </StackPanel>
+                        </StackPanel>
+                    </StackPanel>
                 </StackPanel>
             </ScrollViewer>
 

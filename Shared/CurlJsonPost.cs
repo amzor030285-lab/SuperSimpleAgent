@@ -50,18 +50,27 @@ public static class CurlJsonPost
         int timeoutSeconds, Action<Process> consume)
     {
         string pipeName = "llmcurl_" + Guid.NewGuid().ToString("N");
+        string configPipeName = "llmcurlcfg_" + Guid.NewGuid().ToString("N");
         byte[] jsonBytes = Encoding.UTF8.GetBytes(payload.ToString(Formatting.None));
+        // Headers (including the bearer token) go through a --config pipe,
+        // never the command line. -S surfaces curl errors in stderr. No -f
+        // here: one-shot callers (embeddings, Jev, reviewer) read the API's
+        // error body from stdout, so HTTP >= 400 must stay visible as data.
+        byte[] configBytes = Encoding.UTF8.GetBytes(
+            "header = " + Quote("Content-Type: application/json") + "\n"
+            + (string.IsNullOrEmpty(apiKey) ? "" : "header = " + Quote("Authorization: Bearer " + apiKey) + "\n"));
 
         using (NamedPipeServerStream pipeServer = new NamedPipeServerStream(
             pipeName, PipeDirection.Out, 1, PipeTransmissionMode.Byte))
+        using (NamedPipeServerStream configPipe = new NamedPipeServerStream(
+            configPipeName, PipeDirection.Out, 1, PipeTransmissionMode.Byte))
         {
-            string args = "-s"
+            string args = "-sS"
                 + TlsCurlFallback.CacertFlag()
                 + (timeoutSeconds > 0 ? " --connect-timeout " + timeoutSeconds : "")
                 + (timeoutSeconds > 0 ? " --max-time " + timeoutSeconds : "")
+                + " --config \"\\\\.\\pipe\\" + configPipeName + "\""
                 + " -X POST"
-                + " -H \"Content-Type: application/json\""
-                + (string.IsNullOrEmpty(apiKey) ? "" : " -H \"Authorization: Bearer " + apiKey + "\"")
                 + " --data-binary \"@\\\\.\\pipe\\" + pipeName + "\""
                 + " \"" + fullUrl + "\"";
 
@@ -79,19 +88,8 @@ public static class CurlJsonPost
 
             using (Process process = Process.Start(psi))
             {
-                Thread pipeThread = new Thread(() =>
-                {
-                    try
-                    {
-                        pipeServer.WaitForConnection();
-                        pipeServer.Write(jsonBytes, 0, jsonBytes.Length);
-                        pipeServer.Flush();
-                        pipeServer.Close();
-                    }
-                    catch { }
-                });
-                pipeThread.IsBackground = true;
-                pipeThread.Start();
+                Thread pipeThread = StartPipeWriter(pipeServer, jsonBytes);
+                Thread configThread = StartPipeWriter(configPipe, configBytes);
 
                 try
                 {
@@ -104,10 +102,35 @@ public static class CurlJsonPost
                 }
 
                 pipeThread.Join(5000);
+                configThread.Join(5000);
                 process.WaitForExit();
                 return process.ExitCode;
             }
         }
+    }
+
+    private static string Quote(string value)
+    {
+        return "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"")
+            .Replace("\r", "\\r").Replace("\n", "\\n") + "\"";
+    }
+
+    private static Thread StartPipeWriter(NamedPipeServerStream pipe, byte[] bytes)
+    {
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                pipe.WaitForConnection();
+                pipe.Write(bytes, 0, bytes.Length);
+                pipe.Flush();
+                pipe.Close();
+            }
+            catch { }
+        });
+        thread.IsBackground = true;
+        thread.Start();
+        return thread;
     }
 
     private static Thread StartStderrReader(Process process, Action<string> onComplete)

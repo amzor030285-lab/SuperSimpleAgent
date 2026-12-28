@@ -6,6 +6,9 @@ public static class AppConstants
     public const int DefaultChatFontSize = 14;
     public const string DefaultAssistantName = "LLM";
 
+    /// <summary>Fork version series (starting at 1.0.0), reported as the MCP clientInfo version.</summary>
+    public const string AppVersion = "1.0.0";
+
     /// <summary>Tools that ask for manual approval when toolsRequiringApproval is unset.
     /// run_python_script executes arbitrary code the same way run_shell_command does,
     /// so it prompts by default too; the Jev gate can auto-answer these prompts when

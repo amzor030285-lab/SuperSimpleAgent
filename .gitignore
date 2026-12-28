@@ -16,6 +16,9 @@ SuperSimpleAgent/
 
 # Runtime data written next to the executables (must never be swept in by "git add -A")
 LLMSettings.ini
+mcp.json
+mcp-oauth-tokens.json
+MCP/
 sessions/
 knowledge/
 memories/
@@ -24,6 +27,7 @@ memories/
 # Local working notes and tool cache (not part of the product)
 UPSTREAM-PORT-PLAN.md
 MCP-PORT-PLAN.md
+LOCAL-SEARCH-PLAN.md
 .firecrawl/
 
 # OS files

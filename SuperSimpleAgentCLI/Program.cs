@@ -273,7 +273,8 @@ namespace SuperSimpleAgentCLI
 
             try
             {
-                Run(args);
+                using (var registry = new ToolRegistry(Config))
+                    Run(args, registry);
             }
             finally
             {
@@ -284,10 +285,9 @@ namespace SuperSimpleAgentCLI
             }
         }
 
-        static void Run(string[] args)
+        static void Run(string[] args, ToolRegistry registry)
         {
             // Initialize tool registry and load tools from tools/ directory
-            ToolRegistry registry = new ToolRegistry(Config);
             string toolsDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "tools");
             registry.LoadToolsFromDirectory(toolsDir);
 

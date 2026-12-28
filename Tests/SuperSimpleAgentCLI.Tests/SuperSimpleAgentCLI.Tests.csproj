@@ -41,6 +41,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="McpTests.cs" />
     <Compile Include="CliRunner.cs" />
     <Compile Include="..\TestHelper.cs">
       <Link>TestHelper.cs</Link>
@@ -96,6 +97,36 @@
     <Compile Include="..\..\Shared\Constants.cs">
       <Link>Shared\Constants.cs</Link>
     </Compile>
+    <Compile Include="..\..\Shared\AtomicFile.cs">
+      <Link>Shared\AtomicFile.cs</Link>
+    </Compile>
+    <Compile Include="..\..\Shared\McpConfig.cs">
+      <Link>Shared\McpConfig.cs</Link>
+    </Compile>
+    <Compile Include="..\..\Shared\McpServer.cs">
+      <Link>Shared\McpServer.cs</Link>
+    </Compile>
+    <Compile Include="..\..\Shared\McpSettings.cs">
+      <Link>Shared\McpSettings.cs</Link>
+    </Compile>
+    <Compile Include="..\..\Shared\McpClient.cs">
+      <Link>Shared\McpClient.cs</Link>
+    </Compile>
+    <Compile Include="..\..\Shared\McpHttp.cs">
+      <Link>Shared\McpHttp.cs</Link>
+    </Compile>
+    <Compile Include="..\..\Shared\McpOAuth.cs">
+      <Link>Shared\McpOAuth.cs</Link>
+    </Compile>
+    <Compile Include="..\..\Shared\WindowsCommandLine.cs">
+      <Link>Shared\WindowsCommandLine.cs</Link>
+    </Compile>
+    <Compile Include="..\..\Shared\TlsConfig.cs">
+      <Link>Shared\TlsConfig.cs</Link>
+    </Compile>
+    <Compile Include="..\..\Shared\TlsCurlFallback.cs">
+      <Link>Shared\TlsCurlFallback.cs</Link>
+    </Compile>
     <Compile Include="..\..\Shared\EndpointUrl.cs">
       <Link>Shared\EndpointUrl.cs</Link>
     </Compile>
@@ -132,17 +163,14 @@
     <Compile Include="..\..\Shared\CurlJsonPost.cs">
       <Link>Shared\CurlJsonPost.cs</Link>
     </Compile>
-    <Compile Include="..\..\Shared\TlsCurlFallback.cs">
-      <Link>Shared\TlsCurlFallback.cs</Link>
-    </Compile>
     <Compile Include="..\..\Shared\ExecBinding.cs">
       <Link>Shared\ExecBinding.cs</Link>
     </Compile>
     <Compile Include="..\..\SuperSimpleAgentCLI\AbortSupport.cs">
       <Link>CLI\AbortSupport.cs</Link>
     </Compile>
-    <Compile Include="..\..\SuperSimpleAgentCLI\ProcessJob.cs">
-      <Link>CLI\ProcessJob.cs</Link>
+    <Compile Include="..\..\Shared\ProcessJob.cs">
+      <Link>Shared\ProcessJob.cs</Link>
     </Compile>
     <Compile Include="..\..\Shared\ManifestScanner.cs">
       <Link>Shared\ManifestScanner.cs</Link>

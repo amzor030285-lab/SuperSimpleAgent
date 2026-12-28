@@ -78,6 +78,9 @@ namespace SuperSimpleAgentGUI
 
         // Per-tool timeout controls (keyed by tool name)
         private readonly Dictionary<string, TextBox> _toolTimeoutControls = new Dictionary<string, TextBox>(StringComparer.OrdinalIgnoreCase);
+        private ConfigHandler _timeoutConfig;
+        private FrameworkElement _timeoutLabel;
+        private FrameworkElement _timeoutGrid;
 
         private readonly string _toolsDir;
 
@@ -409,11 +412,17 @@ namespace SuperSimpleAgentGUI
                 .ToList();
             _systemFonts.Insert(0, "Default");
 
+            // MCP tools join _availableTools before Window_Loaded builds the
+            // tool-timeout section, so cached MCP tools get timeout rows.
+            LoadMcp();
         }
 
         private void SaveButton_Click(object sender, RoutedEventArgs e)
         {
-            SaveCurrentSettings();
+            // Only report success when the settings actually saved: closing
+            // on a failed save would discard every edit silently.
+            if (!SaveCurrentSettings())
+                return;
 
             DialogResult = true;
             Close();
@@ -477,6 +486,8 @@ namespace SuperSimpleAgentGUI
             AppearancePage.Visibility = Visibility.Collapsed;
             SystemPage.Visibility = Visibility.Collapsed;
             ToolsPage.Visibility = Visibility.Collapsed;
+            if (McpPage != null)
+                McpPage.Visibility = Visibility.Collapsed;
             if (RagPage != null)
                 RagPage.Visibility = Visibility.Collapsed;
             if (WorkspacePage != null)
@@ -500,8 +511,12 @@ namespace SuperSimpleAgentGUI
                     }
                     break;
                 case 4: ToolsPage.Visibility = Visibility.Visible; break;
+                case 5:
+                    if (McpPage != null)
+                        McpPage.Visibility = Visibility.Visible;
+                    break;
                 default:
-                    int toolIdx = CategoryListBox.SelectedIndex - 5;
+                    int toolIdx = CategoryListBox.SelectedIndex - 6;
                     if (toolIdx >= 0 && toolIdx < _toolGroupPages.Count)
                         _toolGroupPages[toolIdx].Visibility = Visibility.Visible;
                     break;
@@ -791,7 +806,8 @@ namespace SuperSimpleAgentGUI
             ApiKeyPasswordBox.Password = preset.ApiKey;
             EmbeddingsApiKeyPasswordBox.Password = preset.EmbeddingsApiKey;
 
-            SaveCurrentSettings();
+            if (!SaveCurrentSettings())
+                return;
             App.LoadSettings();
 
             if (_processHandler != null && _processHandler.IsProcessRunning)
@@ -943,6 +959,9 @@ namespace SuperSimpleAgentGUI
 
         private void Options_Closed(object sender, EventArgs e)
         {
+            // Stop an in-flight OAuth sign-in: its listener and token save
+            // must not outlive the dialog.
+            if (signIn != null) signIn.Cancel();
             IndexingStatusHub.Updated -= RefreshIndexingStatusUi;
 
             // A theme previewed here was never persisted unless the dialog was
@@ -982,7 +1001,8 @@ namespace SuperSimpleAgentGUI
         {
             // Persist current Options so the CLI picks them up on /reload,
             // which also runs the RAG index check.
-            SaveCurrentSettings();
+            if (!SaveCurrentSettings())
+                return;
             App.LoadSettings();
 
             if (_processHandler != null && _processHandler.IsProcessRunning)
@@ -991,8 +1011,14 @@ namespace SuperSimpleAgentGUI
                 MessageBox.Show(this, "Start a chat session first so the CLI can build the index.", "RAG", MessageBoxButton.OK, MessageBoxImage.Information);
         }
 
-        private void SaveCurrentSettings()
+        private bool SaveCurrentSettings()
         {
+            if (busy)
+            {
+                MessageBox.Show(this, "Wait for the MCP operation to finish before saving.", "MCP",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return false;
+            }
             ApiKey = ApiKeyPasswordBox.Password;
             EmbeddingsApiKey = EmbeddingsApiKeyPasswordBox.Password;
             JevApiKey = JevApiKeyPasswordBox.Password;
@@ -1001,7 +1027,24 @@ namespace SuperSimpleAgentGUI
             MemoriesDirectoryOverride = NormalizeOptionalPath(MemoriesDirectoryOverride);
             SkillsDirectoryOverride = NormalizeOptionalPath(SkillsDirectoryOverride);
             SaveThemeSelection();
+            try
+            {
+                SaveMcp();
+            }
+            catch (Exception ex)
+            {
+                // An invalid server (duplicate name, bad URL, ...) must not
+                // crash the dialog or lose the rest of the settings.
+                MessageBox.Show(this, "MCP settings were not saved: " + ex.Message, "MCP",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return false;
+            }
             SaveIni(App.ConfigFilePath);
+            // Refresh only after both saves: StoreServer changed the server's
+            // Identity, so refreshing earlier would drop the MCP tools from
+            // _availableTools before GetToolSettings reads the selections.
+            try { RefreshMcpRows(); } catch { }
+            return true;
         }
 
         private void SaveThemeSelection()
@@ -1028,9 +1071,22 @@ namespace SuperSimpleAgentGUI
         {
             return listBox.SelectedItems
                 .OfType<string>()
-                .Select(GetBareToolName)
+                .Select(ResolveToolId)
                 .Where(s => !string.IsNullOrWhiteSpace(s))
                 .ToList();
+        }
+
+        /// <summary>
+        /// Maps a display name to the id the CLI saves and times out on: MCP
+        /// tools keep their "Server__tool" id via McpIds, everything else
+        /// reduces to the bare tool name after the last '/'.
+        /// </summary>
+        private string ResolveToolId(string displayOrName)
+        {
+            string id;
+            if (McpIds != null && McpIds.TryGetValue(displayOrName, out id))
+                return id;
+            return GetBareToolName(displayOrName);
         }
 
         /// <summary>
@@ -1120,6 +1176,9 @@ namespace SuperSimpleAgentGUI
                 // redactsecrets has no UI control yet; carry the current INI
                 // value through so saving Options does not silently reset it.
                 "redactsecrets=" + App.Config.GetConfigInt("redactsecrets", 1),
+                // mcpmaxoutputlength has no UI control yet; carry the current
+                // INI value through so saving Options does not silently reset it.
+                "mcpmaxoutputlength=" + App.Config.GetConfigInt("mcpmaxoutputlength", 20000),
                 // The Jev gate is edited on the System page, but its keys are
                 // read by the CLI from the [Tools] section.
                 "jevbaseurl=" + (JevBaseURL ?? string.Empty),
@@ -1277,50 +1336,76 @@ namespace SuperSimpleAgentGUI
         }
 
         /// <summary>
+        /// Rebuilds the timeout section from the config, keeping values the
+        /// user typed but has not saved yet. Called again whenever MCP
+        /// discovery adds or removes tools.
+        /// </summary>
+        private void RebuildToolTimeouts()
+        {
+            if (_timeoutConfig != null) BuildToolTimeoutsUI(_timeoutConfig);
+        }
+
+        /// <summary>
         /// Adds a per-tool timeout section to the Tools page.
         /// Each known tool gets a label and a small TextBox for its timeout in seconds.
         /// Values are stored in config as tooltimeout.&lt;toolname&gt;.
         /// </summary>
         private void BuildToolTimeoutsUI(ConfigHandler config)
         {
-            _toolTimeoutControls.Clear();
+            _timeoutConfig = config;
 
-            if (_availableTools.Count == 0)
-                return;
+            // Preserve unsaved edits across the rebuild: a Test/Refresh on the
+            // MCP page must not silently drop typed timeout values.
+            var edits = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var pair in _toolTimeoutControls)
+                edits[pair.Key] = pair.Value.Text;
+            _toolTimeoutControls.Clear();
 
             var stack = ToolsPage.Content as StackPanel;
             if (stack == null)
                 return;
+            if (_timeoutLabel != null) stack.Children.Remove(_timeoutLabel);
+            if (_timeoutGrid != null) stack.Children.Remove(_timeoutGrid);
 
-            stack.Children.Add(new Label
+            if (_availableTools.Count == 0)
+                return;
+
+            var label = new Label
             {
                 Content = "Tool Timeouts (seconds, 0 or blank = no timeout):",
                 Margin = new Thickness(0, 8, 0, 0)
-            });
+            };
+            _timeoutLabel = label;
+            stack.Children.Add(label);
 
             var grid = new Grid();
+            _timeoutGrid = grid;
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(30) });
 
             foreach (string displayName in _availableTools)
             {
-                string toolName = GetBareToolName(displayName);
+                string toolName = ResolveToolId(displayName);
                 int rowIdx = grid.RowDefinitions.Count;
                 grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-                var label = new TextBlock
+                var rowLabel = new TextBlock
                 {
                     Text = displayName,
                     Padding = new Thickness(0, 2, 4, 2),
                     VerticalAlignment = VerticalAlignment.Center
                 };
-                label.SetResourceReference(TextBlock.ForegroundProperty, "LabelTextColorBrush");
-                Grid.SetRow(label, rowIdx);
-                Grid.SetColumn(label, 0);
+                rowLabel.SetResourceReference(TextBlock.ForegroundProperty, "LabelTextColorBrush");
+                Grid.SetRow(rowLabel, rowIdx);
+                Grid.SetColumn(rowLabel, 0);
 
-                string configVal = config.GetConfigValue("tooltimeout." + toolName.ToLowerInvariant());
-                if (string.IsNullOrEmpty(configVal))
-                    configVal = "0";
+                string configVal;
+                if (!edits.TryGetValue(toolName, out configVal))
+                {
+                    configVal = config.GetConfigValue("tooltimeout." + toolName.ToLowerInvariant());
+                    if (string.IsNullOrEmpty(configVal))
+                        configVal = "0";
+                }
                 var textBox = new TextBox
                 {
                     Text = configVal,
@@ -1332,7 +1417,7 @@ namespace SuperSimpleAgentGUI
                 Grid.SetRow(textBox, rowIdx);
                 Grid.SetColumn(textBox, 1);
 
-                grid.Children.Add(label);
+                grid.Children.Add(rowLabel);
                 grid.Children.Add(textBox);
                 _toolTimeoutControls[toolName] = textBox;
             }
@@ -1397,7 +1482,7 @@ namespace SuperSimpleAgentGUI
                 var displayName = item as string;
                 if (displayName == null)
                     continue;
-                if (selectedTools.Contains(displayName) || selectedTools.Contains(GetBareToolName(displayName)))
+                if (selectedTools.Contains(displayName) || selectedTools.Contains(ResolveToolId(displayName)))
                     listBox.SelectedItems.Add(item);
             }
         }

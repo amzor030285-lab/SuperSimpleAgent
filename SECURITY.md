@@ -83,6 +83,22 @@ machine. The following are **not** vulnerabilities, they are the documented beha
   keep them that way unless you fully trust the content being processed. With the Jev gate
   configured, the decision model answers these prompts and only a `confirm` reaches a human.
 
+## MCP servers (`mcp.json`)
+
+- Trust in an MCP server equals trust in `mcp.json` itself, like the tool manifests: a stdio
+  server runs an arbitrary local executable with the configured arguments and environment, and a
+  remote server is whatever the configured URL says. Anyone who can edit `mcp.json` can point a
+  server at any executable or endpoint. The safety guard does not screen MCP calls, and the exec
+  auto-reviewer judges only `run_shell_command` - MCP tools are gated by the usual approval mode
+  and by plan mode (which hides and refuses them).
+- `bearer` and `clientSecret` written by the GUI are DPAPI-protected (`CurrentUser`) in
+  `mcp.json`, and OAuth tokens in `mcp-oauth-tokens.json` are DPAPI-protected the same way.
+  Hand-edited plaintext values are accepted and read as-is. `env` and `headers` stay plaintext.
+  DPAPI is not a defense against other processes of the same user.
+- Remote servers require HTTPS (loopback HTTP only for local testing). On Windows XP the HTTP
+  transport goes through the bundled `curl.exe` with the config passed on stdin, never on the
+  command line, so tokens do not show up in the process list.
+
 ## Safety guard (`auto`/`config` modes)
 
 Unattended execution (approval mode `auto`, or a `config`-mode tool that is not listed in

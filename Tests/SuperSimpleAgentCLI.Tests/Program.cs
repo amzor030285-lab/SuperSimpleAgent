@@ -17,9 +17,15 @@ namespace SuperSimpleAgentCLI.Tests
     {
         static int Main(string[] args)
         {
+            // The --mock-mcp server reads JSON-RPC lines from stdin; without
+            // UTF-8 input encoding the BOM/UTF-8 bytes decode as the OEM
+            // code page and the first line fails to parse.
+            Console.InputEncoding = new UTF8Encoding(false);
             // The suite EXE doubles as a fake curl.exe for the curl-fallback tests
             // (it is copied to curl.exe next to the CLI under test). The mode env
             // var selects it: the CLI launches curl with its own fixed arguments.
+            if (args.Length == 1 && args[0] == "--mock-mcp")
+                return McpTests.Serve();
             if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FAKE_CURL_MODE")))
                 return FakeCurlMain(args);
             return SuiteMain.Run("SuperSimpleAgentCLI", args, Run);
@@ -27,6 +33,7 @@ namespace SuperSimpleAgentCLI.Tests
 
         static void Run()
         {
+            McpTests.Run();
             TestRunner.Run("ConsecutiveToolFailures.streak", () =>
             {
                 int streak = 0;
@@ -6215,7 +6222,7 @@ namespace SuperSimpleAgentCLI.Tests
             string mode = Environment.GetEnvironmentVariable("FAKE_CURL_MODE");
             if (mode == null) mode = "";
             bool hasConnectTimeout = false;
-            string pipeName = null;
+            var pipeNames = new List<string>();
 
             for (int i = 1; i < args.Length; i++)
             {
@@ -6225,7 +6232,7 @@ namespace SuperSimpleAgentCLI.Tests
                 int pipeIdx = a.IndexOf("\\pipe\\", StringComparison.OrdinalIgnoreCase);
                 if (pipeIdx >= 0)
                 {
-                    pipeName = a.Substring(pipeIdx + 6).Trim('"');
+                    pipeNames.Add(a.Substring(pipeIdx + 6).Trim('"'));
                 }
             }
 
@@ -6238,7 +6245,7 @@ namespace SuperSimpleAgentCLI.Tests
                 return 0;
             }
 
-            if (pipeName != null)
+            foreach (string pipeName in pipeNames)
             {
                 // curl(1) opens the \\.\pipe\<name> body pipe directly. .NET's
                 // FileStream rejects device paths, so open it via CreateFile.

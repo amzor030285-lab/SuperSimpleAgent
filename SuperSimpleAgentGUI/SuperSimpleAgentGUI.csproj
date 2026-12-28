@@ -142,6 +142,33 @@
     <Compile Include="..\Shared\ControlPipe\ControlPipe.cs">
       <Link>Shared\ControlPipe\ControlPipe.cs</Link>
     </Compile>
+    <Compile Include="..\Shared\AtomicFile.cs">
+      <Link>Shared\AtomicFile.cs</Link>
+    </Compile>
+    <Compile Include="..\Shared\McpConfig.cs">
+      <Link>Shared\McpConfig.cs</Link>
+    </Compile>
+    <Compile Include="..\Shared\McpServer.cs">
+      <Link>Shared\McpServer.cs</Link>
+    </Compile>
+    <Compile Include="..\Shared\McpSettings.cs">
+      <Link>Shared\McpSettings.cs</Link>
+    </Compile>
+    <Compile Include="..\Shared\McpClient.cs">
+      <Link>Shared\McpClient.cs</Link>
+    </Compile>
+    <Compile Include="..\Shared\ProcessJob.cs">
+      <Link>Shared\ProcessJob.cs</Link>
+    </Compile>
+    <Compile Include="..\Shared\McpHttp.cs">
+      <Link>Shared\McpHttp.cs</Link>
+    </Compile>
+    <Compile Include="..\Shared\McpOAuth.cs">
+      <Link>Shared\McpOAuth.cs</Link>
+    </Compile>
+    <Compile Include="..\Shared\WindowsCommandLine.cs">
+      <Link>Shared\WindowsCommandLine.cs</Link>
+    </Compile>
     <Compile Include="StatusPipeClient.cs" />
     <Compile Include="ControlPipeClient.cs" />
     <Compile Include="IndexingStatusHub.cs" />
@@ -193,6 +220,7 @@
     <Compile Include="Options.xaml.cs">
       <DependentUpon>Options.xaml</DependentUpon>
     </Compile>
+    <Compile Include="Options.Mcp.cs" />
     <Compile Include="OnboardingWizardWindow.xaml.cs">
       <DependentUpon>OnboardingWizardWindow.xaml</DependentUpon>
     </Compile>
